@@ -1,4 +1,4 @@
-# Paimon's Battle Royale（大逃杀）
+# Paimeng's Battle Royale（大逃杀）
 
 Minecraft **1.20.1 / Fabric** 服务端向大逃杀模组：在原版服务器里跑一整局"跳伞—搜物资—毒圈收缩—吃鸡"，
 支持最多 **25 支队伍**（默认四排）、自带地图编辑器、全屏小地图、击倒救援、空投和赛后结算。
