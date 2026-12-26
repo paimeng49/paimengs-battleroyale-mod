@@ -1,0 +1,5 @@
+{
+  "elimination_death": {
+    "sounds": [{"name": "battleroyale:elimination_death", "attenuation_distance": 64}]
+  }
+}

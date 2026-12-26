@@ -1,0 +1,34 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.paimeng.battleroyale.mixin",
+  "compatibilityLevel": "JAVA_17",
+  "mixins": [
+    "AssaultBlockItemMixin",
+    "AssaultExplosionMixin",
+    "DimensionTypeMixin",
+    "FoodDataMixin",
+    "FrozenBiomeMixin",
+    "LivingEntityJumpingAccessor",
+    "LivingEntityMixin",
+    "MinecraftServerAccessor",
+    "MinecraftServerMixin",
+    "PlayerConnectionAccessor",
+    "PlayerDeathChestMixin",
+    "PlayerManagerMixin",
+    "PlayerPeacefulRegenMixin",
+    "ServerLoginListenerAccessor",
+    "ServerPlayerAccessor",
+    "ServerWorldMixin"
+  ],
+  "client": [
+    "BossHealthOverlayAccessor",
+    "ChatScreenMixin",
+    "FrozenRendererMixin",
+    "MapPingHudClickMixin",
+    "NameTagRenderMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}
