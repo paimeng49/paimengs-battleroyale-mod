@@ -1,17 +1,21 @@
 package com.paimeng.battleroyale.game;
+import com.paimeng.battleroyale.match.RoomManager;
 
 import com.paimeng.battleroyale.event.PlayerDownedEvent;
 import com.paimeng.battleroyale.event.PlayerEliminatedEvent;
 import com.paimeng.battleroyale.team.MatchTeam;
 import com.paimeng.battleroyale.team.MatchTeamManager;
+import com.paimeng.battleroyale.zone.RedZoneManager;
 import net.minecraft.ChatFormatting;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.sounds.SoundEvents;
+import net.minecraft.sounds.SoundSource;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.damagesource.DamageTypes;
 import net.minecraft.world.entity.projectile.Projectile;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
 
@@ -43,7 +47,7 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class KillFeed {
 
-    public static final KillFeed INSTANCE = new KillFeed();
+    public static KillFeed current() { return RoomManager.service(KillFeed.class, KillFeed::new); }
 
     /** 超远击杀阈值（米）：击杀者与死者距离超过它，播报插入"在 N 米外"。 */
     private static final double LONG_RANGE_METERS = 50.0;
@@ -83,62 +87,87 @@ public final class KillFeed {
     // 播报正文
     // ==================================================================
 
-    private void announce(ServerPlayer victim, ServerPlayer killer, DamageSource source,
+    private void announce(LivingEntity victim, LivingEntity killer, DamageSource source,
                           boolean eliminated, boolean bleedout) {
         announce(victim, killer, source, eliminated, bleedout, false);
     }
 
-    private void announce(ServerPlayer victim, ServerPlayer killer, DamageSource source,
+    private void announce(LivingEntity victim, LivingEntity killer, DamageSource source,
                           boolean eliminated, boolean bleedout, boolean voluntaryQuit) {
-        MinecraftServer server = victim.server;
+        announce(victim, killer, source, eliminated, bleedout, voluntaryQuit, false);
+    }
+
+    /** 团队竞技只复用播报正文，不发布永久淘汰事件。 */
+    public void announceTeamDeathmatchKill(LivingEntity victim, LivingEntity killer, DamageSource source) {
+        announce(victim, killer, source, true, false, false, true);
+    }
+
+    public void announceAssaultElimination(LivingEntity victim, LivingEntity killer, DamageSource source) {
+        announce(victim, killer, source, true, false, false, true, false);
+    }
+
+    private void announce(LivingEntity victim, LivingEntity killer, DamageSource source,
+                          boolean eliminated, boolean bleedout, boolean voluntaryQuit, boolean tdm) {
+        announce(victim, killer, source, eliminated, bleedout, voluntaryQuit, tdm, true);
+    }
+
+    private void announce(LivingEntity victim, LivingEntity killer, DamageSource source,
+                          boolean eliminated, boolean bleedout, boolean voluntaryQuit, boolean directCombat, boolean notes) {
+        MinecraftServer server = victim.getServer();
         if (server == null) {
             return;
         }
         String verb = eliminated ? "淘汰" : "击倒";
-        String victimName = victim.getGameProfile().getName();
+        String victimName = participantName(victim);
 
-        boolean zone = ZoneDamage.isZoneDamage(source)
-                || source.is(DamageTypes.MAGIC) || source.is(DamageTypes.STARVE);
-        boolean byPlayer = killer != null && !bleedout;
+        boolean zone = !directCombat && (ZoneDamage.isZoneDamage(source)
+                || source.is(DamageTypes.MAGIC) || source.is(DamageTypes.STARVE));
+        // [r-FROZEN] 严重失温冻伤致死：走无击杀者的环境文案管线，单独按"没抗住暴风雪"播报。
+        boolean cold = !directCombat && FrozenMode.isColdDamage(source);
+        // [r245] 轰炸区炸弹致死：爆炸型伤害 + 死者位置命中近 1 秒内的炸弹爆炸标记。
+        boolean blast = !directCombat && victim instanceof ServerPlayer player && RedZoneManager.current().isRedZoneBlast(player, source);
+        boolean byPlayer = killer != null && !bleedout && !cold;
         // 死因分类：玩家击杀 / 流血淘汰 / 毒圈 / 其它意外（摔落、岩浆、/kill）。
-        int meters = byPlayer ? Math.round(killer.distanceTo(victim)) : -1;
+        float distance = byPlayer ? killer.distanceTo(victim) : -1;
+        int meters = directCombat && distance > LONG_RANGE_METERS ? (int) Math.ceil(distance) : Math.round(distance);
         String weapon = byPlayer ? weaponName(killer) : null;
-        String killerName = byPlayer ? killer.getGameProfile().getName() : null;
+        String killerName = byPlayer ? participantName(killer) : null;
         UUID killerId = byPlayer ? killer.getUUID() : null;
 
-        for (ServerPlayer receiver : server.getPlayerList().getPlayers()) {
-            if (!com.paimeng.battleroyale.util.BrText.inGameWorld(receiver)) {
+        for (ServerPlayer receiver : RoomManager.players(server)) {
+            if (directCombat ? !RoomManager.owns(receiver) : !com.paimeng.battleroyale.util.BrText.inGameWorld(receiver)) {
                 continue;
             }
             UUID receiverId = receiver.getUUID();
             if (receiverId.equals(victim.getUUID())) {
-                // 自己击倒/被淘汰：按"被对面打"口径给红字（自己不响音效，避免吵到自己）。
+                // 经典保持本人静音；团队竞技本人也听低音。
                 receiver.displayClientMessage(
-                        Component.literal(passiveText(victimName, killerName, weapon, meters, verb, bleedout, zone, voluntaryQuit))
+                        Component.literal(passiveText(victimName, killerName, weapon, meters, verb, bleedout, zone, voluntaryQuit, blast, cold))
                                 .withStyle(ChatFormatting.RED), false);
+                if (notes && directCombat) playFeedNote(receiver, PITCH_LOW, true);
             } else if (receiverId.equals(killerId)) {
-                // 击杀者本人：绿字"你用 X 淘汰了 B"，高音。
-                receiver.displayClientMessage(Component.literal(
-                                "你 使用 " + weapon + ' ' + verb + '了' + victimName)
+                receiver.displayClientMessage(Component.literal(directCombat
+                                ? activeText(killerName, weapon, victimName, meters, verb)
+                                : "你 使用 " + weapon + ' ' + verb + '了' + victimName)
                         .withStyle(ChatFormatting.GREEN), false);
-                playNote(receiver, PITCH_HIGH);
-            } else if (MatchTeamManager.INSTANCE.isTeammate(receiverId, victim.getUUID())) {
+                if (notes) playFeedNote(receiver, PITCH_HIGH, directCombat);
+            } else if (MatchTeamManager.current().isTeammate(receiverId, victim.getUUID())) {
                 // 死者队：红字 + 低音音符盒
                 receiver.displayClientMessage(
-                        Component.literal("队友 " + passiveText(victimName, killerName, weapon, meters, verb, bleedout, zone, voluntaryQuit))
+                        Component.literal("队友 " + passiveText(victimName, killerName, weapon, meters, verb, bleedout, zone, voluntaryQuit, blast, cold))
                                 .withStyle(ChatFormatting.RED), false);
-                playNote(receiver, PITCH_LOW);
-            } else if (killerId != null && MatchTeamManager.INSTANCE.isTeammate(receiverId, killerId)) {
+                if (notes) playFeedNote(receiver, PITCH_LOW, directCombat);
+            } else if (killerId != null && MatchTeamManager.current().isTeammate(receiverId, killerId)) {
                 // 击杀者队：绿字 + 高音音符盒
                 receiver.displayClientMessage(
                         Component.literal("队友 " + activeText(killerName, weapon, victimName, meters, verb))
                                 .withStyle(ChatFormatting.GREEN), false);
-                playNote(receiver, PITCH_HIGH);
+                if (notes) playFeedNote(receiver, PITCH_HIGH, directCombat);
             } else {
                 // 无关人员：白字，无音效
                 receiver.displayClientMessage(Component
                         .literal(byPlayer ? activeText(killerName, weapon, victimName, meters, verb)
-                                : passiveText(victimName, killerName, weapon, meters, verb, bleedout, zone, voluntaryQuit))
+                                : passiveText(victimName, killerName, weapon, meters, verb, bleedout, zone, voluntaryQuit, blast, cold))
                         .withStyle(ChatFormatting.WHITE), false);
             }
         }
@@ -158,9 +187,9 @@ public final class KillFeed {
     /** 被动句：{@code B 被 A 使用 [武器] 淘汰了}；无击杀者时走环境/意外文案。 */
     private static String passiveText(String victimName, String killerName, String weapon,
                                       int meters, String verb, boolean bleedout, boolean zone,
-                                      boolean voluntaryQuit) {
+                                      boolean voluntaryQuit, boolean blast, boolean cold) {
         if (killerName == null) {
-            return envText(victimName, verb, bleedout, zone, voluntaryQuit);
+            return envText(victimName, verb, bleedout, zone, voluntaryQuit, blast, cold);
         }
         StringBuilder sb = new StringBuilder();
         sb.append(victimName).append(" 被 ").append(killerName);
@@ -171,9 +200,21 @@ public final class KillFeed {
         return sb.toString();
     }
 
-    /** 环境（无击杀者）文案：流血淘汰单列，毒圈按"圈外太久"口径，主动退出单列，其余按意外口径。 */
+    /** 环境（无击杀者）文案：轰炸区炸死单列（需求口径「被轰炸区炸飞了」），
+     *  流血淘汰单列，毒圈按"圈外太久"口径，主动退出单列，其余按意外口径。 */
     private static String envText(String victimName, String verb, boolean bleedout, boolean zone,
-                                  boolean voluntaryQuit) {
+                                  boolean voluntaryQuit, boolean blast, boolean cold) {
+        if (cold && !bleedout) {
+            // 极寒模式严重失温冻伤：击倒与淘汰两种口径（倒地后流血淘汰仍走常规流血文案）。
+            return "淘汰".equals(verb)
+                    ? victimName + " 没能抗住这波暴风雪，倒下了..."
+                    : victimName + " 没能抗住这波暴风雪，击倒了...";
+        }
+        if (blast) {
+            return "淘汰".equals(verb)
+                    ? victimName + " 被轰炸区炸飞了"
+                    : victimName + " 被轰炸区炸飞，倒下了";
+        }
         if (voluntaryQuit) {
             return victimName + " 主动退出对局，击杀者记为「环境/主动退出」，判定阵亡";
         }
@@ -187,7 +228,7 @@ public final class KillFeed {
     }
 
     /** 击杀者武器名：主手 DisplayName；空手 → "徒手"（需求口径）。 */
-    private static String weaponName(ServerPlayer killer) {
+    private static String weaponName(LivingEntity killer) {
         ItemStack stack = killer.getMainHandItem();
         if (stack.isEmpty() || stack.is(Items.AIR)) {
             return "徒手";
@@ -200,9 +241,12 @@ public final class KillFeed {
      * 从伤害源解析击杀者：本体攻击取 getEntity；弓箭 / 子弹取弹体 Owner
      * （Projectile#getOwner），都找不到（毒圈 / 摔死 / 岩浆）返回 null。
      */
-    public static ServerPlayer resolveKiller(ServerPlayer victim, DamageSource source) {
+    public static LivingEntity resolveKiller(LivingEntity victim, DamageSource source) {
         if (source == null) {
             return null;
+        }
+        if (source.getEntity() instanceof com.paimeng.battleroyale.entity.BattleRoyaleBot bot && bot != victim) {
+            return bot;
         }
         if (source.getEntity() instanceof ServerPlayer player && player != victim) {
             return player;
@@ -228,12 +272,13 @@ public final class KillFeed {
      */
     private void checkTeamWipe(PlayerEliminatedEvent event) {
         MinecraftServer server = event.server();
-        MatchTeam victimTeam = MatchTeamManager.INSTANCE.teamOf(event.player().getUUID());
+        LivingEntity victim = event.player();
+        MatchTeam victimTeam = MatchTeamManager.current().teamOf(victim.getUUID());
         if (server == null || victimTeam == null) {
             return;
         }
         for (UUID memberId : victimTeam.memberIds()) {
-            if (!MatchTeamManager.INSTANCE.wasEliminatedThisMatch(memberId)) {
+            if (!MatchTeamManager.current().wasEliminatedThisMatch(memberId)) {
                 return; // 还有存活/倒地（倒地此刻尚未进淘汰名册）的队员
             }
         }
@@ -243,16 +288,16 @@ public final class KillFeed {
         String wipeText = "#" + victimTeam.getTeamNumber() + "队 全队覆灭！";
         UUID killerId = event.killer() == null ? null : event.killer().getUUID();
         UUID victimId = event.player().getUUID();
-        for (ServerPlayer receiver : server.getPlayerList().getPlayers()) {
+        for (ServerPlayer receiver : RoomManager.players(server)) {
             if (!com.paimeng.battleroyale.util.BrText.inGameWorld(receiver)) {
                 continue;
             }
             UUID receiverId = receiver.getUUID();
-            if (receiverId.equals(victimId) || MatchTeamManager.INSTANCE.isTeammate(receiverId, victimId)) {
+            if (receiverId.equals(victimId) || MatchTeamManager.current().isTeammate(receiverId, victimId)) {
                 // 死者队（含被淘汰者本人）：红字 + 鼓声
                 receiver.displayClientMessage(Component.literal(wipeText).withStyle(ChatFormatting.RED), false);
                 receiver.playSound(SoundEvents.NOTE_BLOCK_BASEDRUM.value(), 1.0f, 1.0f);
-            } else if (killerId != null && MatchTeamManager.INSTANCE.isTeammate(receiverId, killerId)) {
+            } else if (killerId != null && MatchTeamManager.current().isTeammate(receiverId, killerId)) {
                 // 击杀者队：绿字 + 凋灵音效
                 receiver.displayClientMessage(Component.literal(wipeText).withStyle(ChatFormatting.GREEN), false);
                 receiver.playSound(SoundEvents.WITHER_DEATH, 1.0f, 1.0f);
@@ -262,7 +307,12 @@ public final class KillFeed {
         }
     }
 
-    private static void playNote(ServerPlayer receiver, float pitch) {
-        receiver.playSound(SoundEvents.NOTE_BLOCK_PLING.value(), 1.0f, pitch);
+    private static String participantName(LivingEntity entity) {
+        return entity instanceof ServerPlayer p ? p.getGameProfile().getName() : entity.getName().getString();
+    }
+
+    private static void playFeedNote(ServerPlayer receiver, float pitch, boolean tdm) {
+        if (tdm) receiver.playNotifySound(SoundEvents.NOTE_BLOCK_PLING.value(), SoundSource.MASTER, 1.0f, pitch);
+        else receiver.playSound(SoundEvents.NOTE_BLOCK_PLING.value(), 1.0f, pitch);
     }
 }

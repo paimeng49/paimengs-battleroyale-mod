@@ -1,4 +1,5 @@
 package com.paimeng.battleroyale.game;
+import com.paimeng.battleroyale.match.RoomManager;
 
 import com.paimeng.battleroyale.BattleRoyaleMod;
 import com.paimeng.battleroyale.map.GameWorldManager;
@@ -56,6 +57,11 @@ public final class DeathChestManager {
      */
     private static final Map<ResourceKey<Level>, List<BlockPos>> PLACED_CHESTS = new ConcurrentHashMap<>();
 
+    public static boolean isDeathChest(ServerLevel level, BlockPos pos) {
+        List<BlockPos> positions = PLACED_CHESTS.get(level.dimension());
+        return positions != null && positions.contains(pos);
+    }
+
     /** 记一格死亡箱坐标（放置成功后调用）。 */
     private static void registerChest(ServerLevel level, BlockPos pos) {
         PLACED_CHESTS.computeIfAbsent(level.dimension(),
@@ -91,7 +97,7 @@ public final class DeathChestManager {
 
     /** 关服兜底：台账整体作废（磁盘状态由各自的 save 流程负责）。 */
     public static void clearTracking() {
-        PLACED_CHESTS.clear();
+        RoomManager.clearLedger(PLACED_CHESTS);
     }
 
     private DeathChestManager() {
@@ -145,11 +151,11 @@ public final class DeathChestManager {
 
     /** 收装备资格判定（局内参赛者、游戏维度、非旁观创造）：可收返回 {@code null}，否则返回拒绝原因。 */
     private static String rejectionReason(ServerPlayer player) {
-        GamePhase phase = GameManager.INSTANCE.getPhase();
+        GamePhase phase = GameManager.current().getPhase();
         if (phase != GamePhase.FLIGHT && phase != GamePhase.RUNNING && phase != GamePhase.ENDED) {
             return "阶段为 " + phase.name() + "（局外 / 等待大厅不动任何人）";
         }
-        if (!GameManager.INSTANCE.isJoined(player.getGameProfile().getName())) {
+        if (!GameManager.current().isJoined(player.getGameProfile().getName())) {
             return "不在本局名单（观战者 / 管理员）";
         }
         if (!GameWorldManager.isGameWorld(player.level().dimension())) {
@@ -268,6 +274,20 @@ public final class DeathChestManager {
         return true;
     }
 
+    public static void botChest(ServerLevel level, com.paimeng.battleroyale.entity.BattleRoyaleBot bot) {
+        List<ItemStack> gear = new java.util.ArrayList<>();
+        for (var slot : net.minecraft.world.entity.EquipmentSlot.values()) {
+            ItemStack stack = bot.getItemBySlot(slot);
+            if (!stack.isEmpty()) gear.add(stack.copy());
+            bot.setItemSlot(slot, ItemStack.EMPTY);
+        }
+        ItemStack supplies = bot.takeSupplies();
+        if (!supplies.isEmpty()) gear.add(supplies);
+        BlockPos pos = findGroundCell(level, bot.blockPosition());
+        if (pos == null || !canPlaceChest(level, pos)) scatter(level, bot.blockPosition(), gear);
+        else placeSingle(level, pos, bot.getDirection(), gear, null);
+    }
+
     private static boolean placeSingle(ServerLevel level, BlockPos pos, Direction facing,
                                        List<ItemStack> stacks, ServerPlayer victim) {
         level.setBlockAndUpdate(pos, Blocks.CHEST.defaultBlockState().setValue(ChestBlock.FACING, facing));
@@ -282,11 +302,8 @@ public final class DeathChestManager {
         }
         chest.setCustomName(Component.literal("死亡箱"));
         chest.setChanged();
-        if (put < stacks.size()) {
-            // 只在"多于 27 件又拼不出双箱"的罕见情况触发：余量原地掉落，不丢装备。
-            scatter(level, pos, stacks.subList(put, stacks.size()));
-        }
-        finish(level, pos, stacks.size(), put == stacks.size(), victim);
+        if (put < stacks.size()) scatter(level, pos, stacks.subList(put, stacks.size()));
+        if (victim != null) finish(level, pos, stacks.size(), put == stacks.size(), victim);
         return true;
     }
 

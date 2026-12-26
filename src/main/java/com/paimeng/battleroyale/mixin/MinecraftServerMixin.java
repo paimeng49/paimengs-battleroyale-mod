@@ -33,7 +33,7 @@ public abstract class MinecraftServerMixin {
 
     @Inject(method = "stopServer()V", at = @At("HEAD"))
     private void battleroyale$clearCustomWorlds(CallbackInfo ci) {
-        MatchTeamManager.INSTANCE.clearSilently();
+        MatchTeamManager.current().clearSilently();
         GameWorldManager.onServerStopping();
         EditWorldManager.onServerStopping();
     }

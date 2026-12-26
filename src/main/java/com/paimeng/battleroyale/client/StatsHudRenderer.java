@@ -1,6 +1,8 @@
 package com.paimeng.battleroyale.client;
 
+import com.paimeng.battleroyale.game.mode.BattleModeRegistry;
 import com.paimeng.battleroyale.map.GameWorldManager;
+import com.paimeng.battleroyale.mixin.BossHealthOverlayAccessor;
 import com.paimeng.battleroyale.util.BrText;
 import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;
@@ -51,30 +53,52 @@ public final class StatsHudRenderer {
         if (!inGameDimension()) {
             return;
         }
-        if (!ClientStatsState.hasStats()) {
-            return;
-        }
+        var stats = ClientStatsState.current();
+        if (stats.remainingPlayers() < 0) return;
 
         Font text = client.font;
         int y = MARGIN_Y;
-        GuiDraw.drawTextWithShadow(matrices, text,
-                BrText.mutable("剩余：").withStyle(ChatFormatting.GRAY)
-                        .append(BrText.of(Integer.toString(ClientStatsState.remainingPlayers()))),
-                MARGIN_X, y, REMAINING);
-        y += text.lineHeight + LINE_GAP;
-        // [BR-MATCHTEAM 模块四] 存活队伍数：只在服务端下发 ≥0 时画（-1 = 大厅 / 旧包）。
-        int teams = ClientStatsState.remainingTeams();
-        if (teams >= 0) {
+        if (BattleModeRegistry.TDM.equals(stats.modeId())) {
+            renderTdmScore(graphics, client, stats.redKills(), stats.blueKills());
+        } else {
             GuiDraw.drawTextWithShadow(matrices, text,
-                    BrText.mutable("队伍：").withStyle(ChatFormatting.GRAY)
-                            .append(BrText.of(Integer.toString(teams))),
-                    MARGIN_X, y, TEAM_COLOR);
+                    BrText.mutable("剩余：").withStyle(ChatFormatting.GRAY)
+                            .append(BrText.of(Integer.toString(stats.remainingPlayers()))),
+                    MARGIN_X, y, REMAINING);
             y += text.lineHeight + LINE_GAP;
+            if (stats.remainingTeams() >= 0) {
+                GuiDraw.drawTextWithShadow(matrices, text,
+                        BrText.mutable("队伍：").withStyle(ChatFormatting.GRAY)
+                                .append(BrText.of(Integer.toString(stats.remainingTeams()))),
+                        MARGIN_X, y, TEAM_COLOR);
+                y += text.lineHeight + LINE_GAP;
+            }
         }
         GuiDraw.drawTextWithShadow(matrices, text,
                 BrText.mutable("击杀：").withStyle(ChatFormatting.GRAY)
-                        .append(BrText.of(Integer.toString(ClientStatsState.kills()))),
+                        .append(BrText.of(Integer.toString(stats.kills()))),
                 MARGIN_X, y, KILLS);
+    }
+
+    private static void renderTdmScore(GuiGraphics graphics, Minecraft client, int red, int blue) {
+        var score = BrText.mutable("红队 ").append(BrText.mutable(Integer.toString(red)).withStyle(ChatFormatting.RED))
+                .append(BrText.of(" : "))
+                .append(BrText.mutable(Integer.toString(blue)).withStyle(ChatFormatting.BLUE))
+                .append(BrText.of(" 蓝队"));
+        Font font = client.font;
+        int width = font.width(score);
+        int x = (graphics.guiWidth() - width) / 2;
+        int y = 8;
+        // 原版 BossBar 从 Y=12 开始，行高 19，只绘制到屏幕上方约三分之一。
+        int bars = ((BossHealthOverlayAccessor) client.gui.getBossOverlay()).battleroyale$getEvents().size();
+        if (bars > 0) {
+            int visible = Math.max(1, (graphics.guiHeight() / 3 - 12 + 18) / 19);
+            y = 12 + 19 * Math.min(bars, visible) + 6;
+        }
+        // 窄窗口时避免盖住左边的队伍列表或右边的小地图。
+        if (x < MapHudRenderer.SIDE_CLEARANCE + 4) y = Math.max(y, MapHudRenderer.SIDE_CLEARANCE + 4);
+        graphics.fill(x - 4, y - 2, x + width + 4, y + font.lineHeight + 2, 0x99000000);
+        GuiDraw.drawTextWithShadow(graphics, font, score, x, y, 0xFFF0F0F0);
     }
 
     /**
@@ -83,11 +107,9 @@ public final class StatsHudRenderer {
      * [BR-HUD-REJOIN] 非游戏维度同样返回 0：这里不画了，不能让队友列表空让两行。
      */
     public static int occupiedHeight(Font text) {
-        if (!inGameDimension() || !ClientStatsState.hasStats()) {
-            return 0;
-        }
-        // 剩余 / 击杀 两行恒定，队伍行只在服务端下发 ≥0 时多占一行。
-        int lines = 2 + (ClientStatsState.remainingTeams() >= 0 ? 1 : 0);
+        var stats = ClientStatsState.current();
+        if (!inGameDimension() || stats.remainingPlayers() < 0) return 0;
+        int lines = BattleModeRegistry.TDM.equals(stats.modeId()) ? 1 : 2 + (stats.remainingTeams() >= 0 ? 1 : 0);
         return lines * (text.lineHeight + LINE_GAP);
     }
 

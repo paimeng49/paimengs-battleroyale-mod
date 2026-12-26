@@ -1,4 +1,5 @@
 package com.paimeng.battleroyale.game;
+import com.paimeng.battleroyale.match.RoomManager;
 
 import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.nbt.CompoundTag;
@@ -23,7 +24,7 @@ import java.util.Random;
  */
 public final class VictoryFireworks {
 
-    public static final VictoryFireworks INSTANCE = new VictoryFireworks();
+    public static VictoryFireworks current() { return RoomManager.service(VictoryFireworks.class, VictoryFireworks::new); }
 
     /** 特效总时长：4 秒（需求口径 3~5 秒）。 */
     private static final int DURATION_TICKS = 80;

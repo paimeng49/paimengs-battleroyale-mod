@@ -1,6 +1,8 @@
 package com.paimeng.battleroyale.client;
 
+import com.paimeng.battleroyale.game.mode.BattleModeRegistry;
 import com.paimeng.battleroyale.network.StatsSyncPayload;
+import net.minecraft.client.Minecraft;
 
 /**
  * 客户端这一侧的本局统计缓存（只读）：剩余存活人数 + 自己的击杀数。
@@ -27,21 +29,18 @@ public final class ClientStatsState {
         snapshot = StatsSyncPayload.empty();
     }
 
-    /** 有没有可显示的统计（服务端进入 RUNNING 后才有）。 */
-    public static boolean hasStats() {
-        return snapshot.remainingPlayers() >= 0;
+    public static boolean isTdm() {
+        return BattleModeRegistry.TDM.equals(current().modeId());
     }
 
-    public static int remainingPlayers() {
-        return snapshot.remainingPlayers();
+    public static StatsSyncPayload current() {
+        var stats = snapshot;
+        var level = Minecraft.getInstance().level;
+        if (stats.roomDimension() != null && (level == null
+                || !stats.roomDimension().equals(level.dimension().location()))) {
+            return StatsSyncPayload.empty();
+        }
+        return stats;
     }
 
-    /** [BR-MATCHTEAM] 存活队伍数（-1 = 大厅 / 旧服务端，HUD 不画这一行）。 */
-    public static int remainingTeams() {
-        return snapshot.remainingTeams();
-    }
-
-    public static int kills() {
-        return snapshot.kills();
-    }
 }

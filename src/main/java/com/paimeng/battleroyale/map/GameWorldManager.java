@@ -1,4 +1,6 @@
 package com.paimeng.battleroyale.map;
+import com.paimeng.battleroyale.match.RoomManager;
+import com.paimeng.battleroyale.match.MatchRoom;
 
 import com.google.common.collect.ImmutableList;
 import com.paimeng.battleroyale.BattleRoyaleMod;
@@ -12,14 +14,19 @@ import com.paimeng.battleroyale.mixin.MinecraftServerAccessor;
 import com.paimeng.battleroyale.network.LootPointsSync;
 import com.paimeng.battleroyale.util.BrText;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.ChatFormatting;
+import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerBossEvent;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.BossEvent;
 import net.minecraft.world.level.GameType;
 import net.minecraft.server.level.TicketType;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.util.Mth;
 import net.minecraft.core.Registry;
@@ -43,7 +50,6 @@ import net.minecraft.world.entity.player.Player;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -55,6 +61,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 /**
@@ -117,6 +124,13 @@ public final class GameWorldManager {
         return t;
     });
     private static volatile MinecraftServer currentServer;
+    /**
+     * [BR-COPY-PROGRESS] 正在复制区块的维度的进度条会话（key = 游戏维度）。
+     * 复制期间发起者 / 中途 join 的玩家都从这里领自己的 BossBar，复制结束统一收尾。
+     */
+    private static final Map<ResourceKey<Level>, CopySession> COPY_SESSIONS = new ConcurrentHashMap<>();
+    /** [BR-COPY-PROGRESS] 复制完成/失败后进度条的停留时长：2 秒（40 tick），到时自动移除。 */
+    private static final int COPY_BAR_HOLD_TICKS = 40;
 
     private GameWorldManager() {
     }
@@ -125,13 +139,24 @@ public final class GameWorldManager {
     // 维度标识
     // ==================================================================
 
-    public static ResourceLocation dimensionId(String mapId) {
-        return new ResourceLocation(DIMENSION_NAMESPACE, MapManager.safeId(mapId).toLowerCase());
+    // 无后缀的旧比赛维度已废弃；管理员预览也不占用比赛房间目录。
+    public static ResourceKey<Level> roomDimension(String mapId, int roomIndex) {
+        if (roomIndex < 1 || roomIndex > 8) throw new IllegalArgumentException("房间编号应为 1~8");
+        String path = MapManager.safeId(mapId).toLowerCase(java.util.Locale.ROOT) + "_r" + roomIndex;
+        if (!path.matches("[a-z0-9_-]+")) throw new IllegalArgumentException("地图编号不合法");
+        return KEYS.computeIfAbsent(path,id -> ResourceKey.create(Registries.DIMENSION,new ResourceLocation(DIMENSION_NAMESPACE,id)));
     }
-
+    public static String mapPath(String path) { return path.replaceFirst("(_r[1-8]|_preview)$", ""); }
+    public static String mapIdOfRoomDimension(ResourceKey<Level> dimension) { return resolveMapId(dimension); }
+    public static ResourceLocation dimensionId(String mapId) { return worldKey(mapId).location(); }
     public static ResourceKey<Level> worldKey(String mapId) {
-        return KEYS.computeIfAbsent(MapManager.safeId(mapId).toLowerCase(),
-                id -> ResourceKey.create(Registries.DIMENSION, new ResourceLocation(DIMENSION_NAMESPACE, id)));
+        MatchRoom room=RoomManager.current();
+        if (room.dimension!=null && room.mapId.equals(mapId)) return room.dimension;
+        return previewKey(mapId);
+    }
+    private static ResourceKey<Level> previewKey(String mapId) {
+        String path=MapManager.safeId(mapId).toLowerCase(java.util.Locale.ROOT)+"_preview";
+        return KEYS.computeIfAbsent(path,id -> ResourceKey.create(Registries.DIMENSION,new ResourceLocation(DIMENSION_NAMESPACE,id)));
     }
 
     public static boolean isGameWorld(ResourceKey<Level> key) {
@@ -143,9 +168,11 @@ public final class GameWorldManager {
         if (!isGameWorld(key)) {
             return null;
         }
-        String path = key.location().getPath();
+        MatchRoom room=RoomManager.at(key);
+        if (room!=null) return room.map;
+        String path = mapPath(key.location().getPath());
         for (GameMap map : MapManager.INSTANCE.listMaps()) {
-            if (MapManager.safeId(map.mapId).toLowerCase().equals(path)) {
+            if (MapManager.safeId(map.mapId).toLowerCase(java.util.Locale.ROOT).equals(path)) {
                 return map;
             }
         }
@@ -161,10 +188,11 @@ public final class GameWorldManager {
         if (!isGameWorld(key)) {
             return null;
         }
-        String dimKey = key.location().toString();
-        String path = dimKey.substring(dimKey.indexOf(':') + 1);
+        MatchRoom room=RoomManager.at(key);
+        if (room!=null) return room.mapId;
+        String path = mapPath(key.location().getPath());
         for (GameMap map : MapManager.INSTANCE.listMaps()) {
-            if (MapManager.safeId(map.mapId).toLowerCase().equals(path)) {
+            if (MapManager.safeId(map.mapId).toLowerCase(java.util.Locale.ROOT).equals(path)) {
                 return map.mapId;
             }
         }
@@ -174,6 +202,14 @@ public final class GameWorldManager {
     /** 供 DimensionTypeMixin 重定向存储目录；未注册的键返回 null（走原版逻辑）。 */
     public static Path storageRootFor(ResourceKey<Level> key) {
         return STORAGE_ROOTS.get(key);
+    }
+
+    /**
+     * [BR-LAG] 当前是否有游戏维度正在后台生成（复制区块 / 迁移 MTR 期间）。
+     * 只给卡顿探针读，让卡顿日志能说明"当时房主正在复制大地图"。
+     */
+    public static boolean isPreparingAny() {
+        return !PREPARING.isEmpty();
     }
 
     /**
@@ -206,6 +242,8 @@ public final class GameWorldManager {
                     continue; // 没生成过数据，保持懒创建：首次 enter 再后台复制
                 }
                 STORAGE_ROOTS.put(key, root);
+                // 启动预挂载不经过 prepareAsync，也必须先准备该维度的铁路目录。
+                migrateMtr(server, map, key);
                 ServerLevel world = buildWorld(server, map, key, 0);
                 BlockPos landing = landingPos(map, world);
                 ChunkPos landingChunk = new ChunkPos(landing);
@@ -248,11 +286,12 @@ public final class GameWorldManager {
         if (server == null) {
             return "服务器尚未就绪";
         }
-        GameMap map = MapManager.INSTANCE.getMap(mapId);
+        GameMap map = match ? RoomManager.config(mapId) : MapManager.INSTANCE.getMap(mapId);
         if (map == null) {
             return "地图不存在：" + mapId;
         }
-        ResourceKey<Level> key = worldKey(map.mapId);
+        ResourceKey<Level> key = match ? worldKey(map.mapId) : previewKey(map.mapId);
+        if (!match && RoomManager.at(player.level().dimension())!=null) return "请先退出当前房间。";
         ResourceKey<Level> fromKey = player.level().dimension();
         if (!match && !isGameWorld(fromKey)) {
             RETURNS.put(player.getUUID(), new MapEditSession.ReturnPoint(
@@ -300,6 +339,9 @@ public final class GameWorldManager {
             MATCH_WAITERS.add(player.getUUID());
         }
         if (PREPARING.contains(key)) {
+            // [BR-COPY-PROGRESS] 复制正在进行中：给这位中途 join 的玩家挂一条
+            // 「游戏地图正在加载中 (x%)，请稍候...」进度条，完成传送后自动移除。
+            addCopyBar(COPY_SESSIONS.get(key), player.getUUID(), true);
             player.displayClientMessage(BrText.of(match
                     ? "对局地图 " + mapId + " 的游戏维度正在后台生成，完成后会自动把你传送进场。"
                     : "游戏维度 " + mapId + " 正在后台生成，完成后会自动传送你进去。"), false);
@@ -320,12 +362,12 @@ public final class GameWorldManager {
         if (server == null) {
             return;
         }
-        for (String name : GameManager.INSTANCE.getRoster()) {
+        for (String name : GameManager.current().getRoster()) {
             ServerPlayer player = server.getPlayerList().getPlayerByName(name);
             if (player == null) {
                 continue; // 离线报名者：本轮静默跳过
             }
-            String mapId = MapQueue.INSTANCE.waitingMapOf(player.getUUID());
+            String mapId = MapQueue.current().waitingMapOf(player.getUUID());
             if (mapId == null) {
                 player.displayClientMessage(BrText.of("你没在任何地图的等待队列里，无法传送进场；"
                         + "请用 /paimengmods br join <mapId> 加入地图后重新开局"), false);
@@ -341,7 +383,7 @@ public final class GameWorldManager {
     /** 游戏维度落盘根目录：saves/&lt;当前存档&gt;/battleroyale_game/&lt;mapId&gt;。 */
     public static Path dimensionRoot(MinecraftServer server, ResourceKey<Level> key) {
         return server.getWorldPath(LevelResource.ROOT)
-                .resolve(DIMENSION_NAMESPACE)
+                .resolve("." + DIMENSION_NAMESPACE)
                 .resolve(key.location().getPath());
     }
 
@@ -350,33 +392,34 @@ public final class GameWorldManager {
         return dimensionRoot(server, key).resolve("region");
     }
 
-    /** MTR 数据目录：saves/&lt;当前存档&gt;/mtr/battleroyale_game/&lt;mapId&gt;。 */
+    /** MTR 数据目录：&lt;当前存档&gt;/mtr/&lt;维度命名空间&gt;/&lt;维度路径&gt;。 */
     public static Path mtrDir(MinecraftServer server, ResourceKey<Level> key) {
+        ResourceLocation dimension = key.location();
         return server.getWorldPath(LevelResource.ROOT)
                 .resolve("mtr")
-                .resolve(DIMENSION_NAMESPACE)
-                .resolve(key.location().getPath());
+                .resolve(dimension.getNamespace())
+                .resolve(dimension.getPath());
     }
 
     /**
      * 硬盘持久化检查（重启后不重复复制的核心）：
      * <ul>
-     *   <li>region 目录存在且有 .mca 文件 → 上次已复制过，绝对跳过复制，直接挂载维度；</li>
-     *   <li>MTR 目录存在且有文件 → 同样跳过复制；</li>
+     *   <li>region 目录有 .mca 文件【且带复制完成标记】→ 上次已完整复制过，绝对跳过复制，直接挂载维度；</li>
+     *   <li>region 目录有 .mca 但没有完成标记 → 上次复制中断的半成品，返回 false 触发清残重拷；</li>
+     *   <li>MTR 数据单独核验，不作为区块已复制的依据；</li>
      *   <li>每次调用都真实 stat 文件系统，不缓存任何 boolean 状态。</li>
      * </ul>
      */
     public static boolean dataAlreadyOnDisk(MinecraftServer server, ResourceKey<Level> key) {
         Path region = regionDir(server, key).toAbsolutePath().normalize();
         boolean hasRegion = hasMcaFiles(region);
-        BattleRoyaleMod.LOGGER.info("[GameWorld] 检查 region 路径：{}，存在：{}", region, hasRegion);
-        if (hasRegion) {
-            return true;
-        }
-        Path mtr = mtrDir(server, key).toAbsolutePath().normalize();
-        boolean hasMtr = hasFiles(mtr);
-        BattleRoyaleMod.LOGGER.info("[GameWorld] 检查 MTR 路径：{}，存在：{}", mtr, hasMtr);
-        return hasMtr;
+        // [BR-COPY-SAFE] 光有 .mca 不算数：必须带复制完成标记才算「上次完整复制过」。
+        // 没有标记 = 上次复制被中断的半成品，让它落到 copySelectedChunks 清残重拷，
+        // 杜绝「复制中断过一次 → 以后每次进图都永远缺那片区块」。
+        boolean completeRegion = hasRegion && MapManager.hasCopyMarker(region);
+        BattleRoyaleMod.LOGGER.info("[GameWorld] 检查 region 路径：{}，存在：{}，完成标记：{}",
+                region, hasRegion, completeRegion);
+        return completeRegion;
     }
 
     /** 目录（含一层 region 命名）里是否存在 .mca 区块文件。 */
@@ -393,10 +436,52 @@ public final class GameWorldManager {
     }
 
     /** 后台线程执行重 IO（复制 region、复制 MTR），完成后回到主线程创建世界。 */
+    public static void prepareRoom(MinecraftServer server, MatchRoom room, Set<UUID> group) {
+        WAITERS.put(room.dimension,new HashSet<>(group));
+        prepareAsync(server,room.map,room.dimension);
+    }
+    public static void cancelRoom(MinecraftServer server, MatchRoom room) {
+        var key=room.dimension;
+        if(RoomManager.at(key)!=room) return;
+        ServerLevel w=server.getLevel(key);
+        if(w!=null && !w.players().isEmpty()) { room.state=MatchRoom.State.FAILED; return; }
+        if(w!=null) unloadGameWorld(server,w);
+        // [BR-MTR-LOAD] 先从 MTR 内存摘掉该维度的 Simulator 并停掉它的 tick，
+        // 再删磁盘目录：否则 MTR 会持续把旧内存状态写回刚清空的目录，
+        // 重开房间时读到的还是上一间的残留。
+        MtrRuntimeLoader.unload(key);
+        STORAGE_ROOTS.remove(key); PREPARING.remove(key); WAITERS.remove(key); dropCopySession(key);
+        RoomManager.retire(room);
+        Path root=dimensionRoot(server,key);
+        // [BR-MTR] 维度卸载后同批清掉本房间的 MTR 数据目录，防止残留。
+        runWorldIo(()->{try { if(Files.exists(root)) deleteTree(root); } catch(IOException e) { BattleRoyaleMod.LOGGER.error("清理失败房间 {}",key,e); } deleteRoomMtrData(server,key); });
+    }
+    public static boolean roomLoaded(MinecraftServer server, MatchRoom room) {
+        ServerLevel world=server.getLevel(room.dimension);
+        if(!isInstanceAlive(world,room.dimension)) throw new IllegalStateException("房间维度失效");
+        ChunkPos pos=new ChunkPos(matchLanding(room.map,world));
+        if (world.getChunkSource().getChunk(pos.x,pos.z,ChunkStatus.FULL,false)==null) return false;
+        com.paimeng.battleroyale.game.mode.TdmShopPlacement.generate(world, room);
+        return true;
+    }
+    public static void landInRoom(ServerPlayer player, MatchRoom room) {
+        ServerLevel w=player.server.getLevel(room.dimension);
+        doMatchTeleport(player,w,room.map);
+        if(player.level()!=w) throw new IllegalStateException("传送失败");
+        BattleRoyaleMod.LOGGER.info("[BR-MTR] 玩家已进入比赛维度={}，铁路目录={}（此行不代表 MTR 已加载）",
+                room.dimension.location(), mtrDir(player.server, room.dimension).toAbsolutePath().normalize());
+        releaseCopyBar(player.getUUID());
+    }
+
     private static void prepareAsync(MinecraftServer server, GameMap map, ResourceKey<Level> key) {
         PREPARING.add(key);
+        MatchRoom owner=RoomManager.at(key);
+        dropCopySession(key);
         Path root = dimensionRoot(server, key);
         STORAGE_ROOTS.put(key, root);
+        // [BR-COPY-PROGRESS] 复制开始前建进度条会话：此刻排队的所有玩家（管理员/房主）
+        // 都领到一条「正在生成游戏维度...」蓝色 BossBar，随复制进度刷新百分比。
+        final CopySession copySession = beginCopySession(server, map, key);
         BattleRoyaleMod.LOGGER.info("游戏维度加载开始：mapId={}", map.mapId);
         BattleRoyaleMod.LOGGER.info("[BR-COPY-DIAG] 创建游戏维度入口：BrCommand/GameWorldManager.enter → "
                         + "GameWorldManager.prepareAsync（本方法）→ MapManager.copySelectedChunks；"
@@ -408,37 +493,69 @@ public final class GameWorldManager {
         IO_EXECUTOR.execute(() -> {
             String error = null;
             int copied = 0;
+            int repairPlaceholders = 0;
             long copyMs = 0;
             boolean skippedCopy = false;
+            boolean diskFatal = false;
             int mtrFiles = 0;
             long mtrMs = 0;
+            MtrRuntimeLoader.Pending mtrPending = null;
             try {
                 // 每次进入都按硬盘文件系统做持久化检查（不用内存状态缓存）：
-                // 目标 region 目录已有 .mca 文件 = 上次已经复制过，绝对跳过复制直接挂载，
-                // 否则退出存档重进会再复制一遍几百 MB 数据，严重卡顿。
-                skippedCopy = dataAlreadyOnDisk(server, key);
+                // 目标 region 目录已有【带完成标记的】 .mca 数据 = 上次已经复制完整过，
+                // 绝对跳过复制直接挂载，否则退出存档重进会再复制一遍几百 MB 数据，严重卡顿；
+                // 有 .mca 却没标记 = 上次中断的半成品 → 不跳过，进 copySelectedChunks 清残重拷。
+                if(owner!=null) {
+                    if(Files.exists(root)) deleteTree(root);
+                    if(Files.exists(root)) throw new IOException("上局房间目录未能清空");
+                }
+                skippedCopy = owner==null && dataAlreadyOnDisk(server, key);
                 if (skippedCopy) {
-                    BattleRoyaleMod.LOGGER.warn("[BR-COPY-DIAG] 目标游戏维度已有数据（region/MTR 已存在）→ "
+                    copySession.doneRegions.set(Math.max(1, copySession.totalRegions));
+                    BattleRoyaleMod.LOGGER.warn("[BR-COPY-DIAG] 目标游戏维度已有完整数据（region 带完成标记）→ "
                             + "跳过复制，不覆盖已有数据；要按新选区重复制请执行 manager game rebuild {}", map.mapId);
                 } else {
+                    // [BR-COPY-PROGRESS] 每复制完一个 .mca 分片回调一次：记最新进度，
+                    // 再转服务端主线程刷新进度条（IO 线程绝不直接碰 BossBar）。
+                    MapManager.CopyProgressListener listener = (done, total) -> {
+                        copySession.totalRegions = Math.max(1, total);
+                        copySession.doneRegions.accumulateAndGet(done, Math::max);
+                        server.execute(() -> refreshCopyBars(copySession));
+                    };
                     long t0 = System.currentTimeMillis();
+                    // [BR-LAG] 局域网 / 单人存档开放联机时，房主自己的客户端也在这台机器上跑：
+                    // 并行度降到 2，把磁盘和 CPU 留一部分给客户端与网络线程，房主不至于"整机卡住"。
+                    boolean dedicated = false;
+                    try {
+                        dedicated = server.isDedicatedServer();
+                    } catch (Throwable ignored) {
+                    }
+                    MapManager.setParallelismLimit(dedicated ? 4 : 2);
                     MapManager.CopyOutcome outcome =
-                            MapManager.INSTANCE.copySelectedChunks(map, regionDir(server, key));
+                            MapManager.INSTANCE.copySelectedChunks(map, regionDir(server, key), listener);
                     copyMs = System.currentTimeMillis() - t0;
                     if (outcome.error != null) {
-                        // 复制不到任何区块就中止：继续建维度只会得到一个全虚空的世界。
+                        // 复制不到任何区块就中止：继续建维度只会得到一个全虚空的世界；
+                        // fatal = 写盘致命故障（磁盘满等），主线程要换成「检查磁盘空间」红字提示。
                         error = outcome.error;
+                        diskFatal = outcome.fatal;
                     } else if (outcome.skipped) {
-                        // copySelectedChunks 内部二次守卫发现目标已存在 → 跳过复制，按已有数据挂载。
+                        // copySelectedChunks 内部二次守卫发现目标已存在（带标记）→ 跳过复制，按已有数据挂载。
                         skippedCopy = true;
+                        copySession.doneRegions.set(Math.max(1, copySession.totalRegions));
                     } else {
                         copied = outcome.copied;
+                        repairPlaceholders = outcome.placeholders;
                     }
                 }
                 if (error == null) {
                     long t0 = System.currentTimeMillis();
                     mtrFiles = migrateMtr(server, map, key);
                     mtrMs = System.currentTimeMillis() - t0;
+                    // [BR-MTR-LOAD] 磁盘复制核验完成后，立刻在后台线程把本维度的 MTR Simulator
+                    // 读盘构造好（FileLoader 是构造期同步读盘，几千个文件不能放主线程）。
+                    // 主线程登记（commit）等 buildWorld 成功后再做。
+                    mtrPending = MtrRuntimeLoader.beginLoad(server, key);
                 }
             } catch (Throwable t) {
                 error = "游戏维度后台生成异常：" + t;
@@ -446,25 +563,40 @@ public final class GameWorldManager {
             }
             final String fError = error;
             final int fCopied = copied;
+            final int fRepairPlaceholders = repairPlaceholders;
             final long fCopyMs = copyMs;
             final boolean fSkipped = skippedCopy;
+            final boolean fDiskFatal = diskFatal;
             final int fMtrFiles = mtrFiles;
             final long fMtrMs = mtrMs;
-            server.execute(() -> finishPrepare(server, map, key, fError, fCopied, fCopyMs, fSkipped, fMtrFiles, fMtrMs));
+            final MtrRuntimeLoader.Pending fMtrPending = mtrPending;
+            // [BR-COPY-PROGRESS] 无论成败都回主线程收尾：finishPrepare 负责完成/失败时
+            // 的进度条定格与 2 秒停留，并保证【复制全部结束后】主线程才建维度、传送玩家。
+            server.execute(() -> {
+                if(server!=currentServer || COPY_SESSIONS.get(key)!=copySession) return;
+                if (owner != null && fError == null) owner.repairPlaceholderChunks = fRepairPlaceholders;
+                try { finishPrepare(server, map, key, fError, fCopied, fCopyMs, fSkipped, fDiskFatal, fMtrFiles, fMtrMs, fMtrPending); }
+                catch(Throwable t) { BattleRoyaleMod.LOGGER.error("房间加载失败 {}",key,t); notifyPlayers(server,copySession.bars.keySet(),"房间加载失败，请重新匹配"); }
+                finally { if(owner!=null && owner.state==MatchRoom.State.COPYING) cancelRoom(server,owner); }
+            });
         });
     }
 
     /** 主线程回调：IO 完成后创建 ServerLevel、挂出生点票据、把排队玩家转入就绪等待队列。 */
     private static void finishPrepare(MinecraftServer server, GameMap map, ResourceKey<Level> key,
                                       String error, int copied, long copyMs, boolean skippedCopy,
-                                      int mtrFiles, long mtrMs) {
+                                      boolean diskFatal, int mtrFiles, long mtrMs,
+                                      MtrRuntimeLoader.Pending mtrPending) {
         PREPARING.remove(key);
         Set<UUID> waiters = WAITERS.remove(key);
         if (waiters == null) {
             waiters = Set.of();
         }
+        // [BR-COPY-PROGRESS] 复制已经全部结束（成功或失败），进度条进入收尾：定格 + 停留 2 秒。
+        CopySession copySession = COPY_SESSIONS.get(key);
         if (!server.isRunning()) {
             STORAGE_ROOTS.remove(key);
+            dropCopySession(key);
             BattleRoyaleMod.LOGGER.warn("服务器已停止，放弃游戏维度 {} 的创建（区块数据已复制在磁盘上，下次进入自动复用）",
                     key.location());
             return;
@@ -473,6 +605,9 @@ public final class GameWorldManager {
             STORAGE_ROOTS.remove(key);
             BattleRoyaleMod.LOGGER.error("游戏维度生成失败：mapId={}，原因：{}", map.mapId, error);
             notifyPlayers(server, waiters, "游戏维度 " + map.mapId + " 生成失败：" + error);
+            completeCopySession(copySession, false, diskFatal
+                    ? "地图复制失败，请检查服务器磁盘空间！"
+                    : "游戏维度生成失败，请查看服务器日志");
             return;
         }
         if (skippedCopy) {
@@ -495,10 +630,15 @@ public final class GameWorldManager {
             STORAGE_ROOTS.remove(key);
             BattleRoyaleMod.LOGGER.error("游戏维度 {} 创建失败", key.location(), e);
             notifyPlayers(server, waiters, "创建游戏维度失败：" + e.getMessage());
+            completeCopySession(copySession, false, "创建游戏维度失败，请查看服务器日志");
             return;
         }
         BattleRoyaleMod.LOGGER.info("游戏维度世界实例创建完成（服务端主线程）：耗时 {}ms，mapId={}",
                 System.currentTimeMillis() - buildStart, map.mapId);
+        // [BR-MTR-LOAD] ServerLevel 已建好：把 IO 线程预先读盘完成的 MTR Simulator
+        // 登记进 MTR（WORLD_ID_LIST + Main.simulators + 挂上它的 tick 调度）。
+        // 没有这一步，磁盘上的铁路目录复制得再正确，MTR 也不知道这个动态维度存在。
+        MtrRuntimeLoader.commit(server, key, mtrPending);
         // 出生点区块预加载：加票据让主线程 tick 里把它推到 FULL，就绪后才传送玩家。
         BlockPos adminLanding = landingPos(map, world);
         try {
@@ -510,6 +650,14 @@ public final class GameWorldManager {
         world.getChunkSource().addRegionTicket(GAME_SPAWN_TICKET, adminChunk, GAME_SPAWN_TICKET_LEVEL, adminChunk);
         BattleRoyaleMod.LOGGER.info("游戏维度出生点区块已排队加载：{} {}，mapId={}（升到 FULL 后允许玩家进入，最长等 {} 秒）",
                 adminChunk.x, adminChunk.z, map.mapId, ENTER_WAIT_TIMEOUT_MS / 1000);
+        MatchRoom owner=RoomManager.at(key);
+        if(owner!=null) {
+            ChunkPos pos=new ChunkPos(matchLanding(map,world));
+            world.getChunkSource().addRegionTicket(GAME_SPAWN_TICKET,pos,GAME_SPAWN_TICKET_LEVEL,pos);
+            owner.state=MatchRoom.State.LOADING;
+            completeCopySession(copySession,true,null);
+            return;
+        }
         for (UUID playerId : waiters) {
             boolean match = MATCH_WAITERS.remove(playerId);
             BlockPos landing = match ? matchLanding(map, world) : adminLanding;
@@ -520,6 +668,182 @@ public final class GameWorldManager {
             }
             PENDING_ENTERS.add(new PendingEnter(playerId, key, map, match, landing));
         }
+        // [BR-COPY-PROGRESS] 复制 100%：进度条定格蓝色满格、标题「生成完毕！正在传送...」，
+        // 停留 2 秒后自动移除；玩家实际传送成功时也会提前撤掉自己那条（见 tickPendingEnters）。
+        completeCopySession(copySession, true, null);
+    }
+
+    // ==================================================================
+    // [BR-COPY-PROGRESS] 区块复制进度条（BossBar）
+    // ==================================================================
+
+    /**
+     * 一次后台复制的进度条会话：每个观看者一条自己的 {@link ServerBossEvent}
+     * （发起者标题「正在生成游戏维度...」，中途 join 的玩家「游戏地图正在加载中 (x%)，请稍候...」）。
+     * done/total 由 IO 线程写、主线程读（volatile + AtomicInteger），
+     * 对 BossBar 的一切增删改只发生在服务端主线程。
+     */
+    private static final class CopySession {
+        final MinecraftServer server;
+        final ResourceKey<Level> key;
+        /** 选区覆盖的 .mca 分片总数（复制开始前由 MapManager 回调报出）。 */
+        volatile int totalRegions = 1;
+        /** 已处理完的分片数。 */
+        final AtomicInteger doneRegions = new AtomicInteger();
+        /** 观看者 UUID → 各自的 BossBar 与标题样式（true = join 等待样式）。 */
+        final Map<UUID, ServerBossEvent> bars = new ConcurrentHashMap<>();
+        final Map<UUID, Boolean> joinerStyle = new ConcurrentHashMap<>();
+        /** 完成/失败后的停留 tick 数；-1 = 复制还没结束。 */
+        volatile int holdTicks = -1;
+        volatile boolean finished;
+
+        CopySession(MinecraftServer server, ResourceKey<Level> key) {
+            this.server = server;
+            this.key = key;
+        }
+
+        /** 复制过程中的百分比：封顶 99%，只有整个复制真正结束才在 completeCopySession 里推成 100%。 */
+        int percent() {
+            int total = Math.max(1, totalRegions);
+            int done = Math.min(Math.max(0, doneRegions.get()), total);
+            return done >= total ? 99 : Math.max(0, done * 100 / total);
+        }
+    }
+
+    /** 主线程：为这次复制建会话，并给此刻已排队的玩家（管理员/房主）挂上进度条。 */
+    private static CopySession beginCopySession(MinecraftServer server, GameMap map, ResourceKey<Level> key) {
+        CopySession session = new CopySession(server, key);
+        COPY_SESSIONS.put(key, session);
+        Set<UUID> waiters = WAITERS.get(key);
+        if (waiters != null) {
+            for (UUID playerId : new ArrayList<>(waiters)) {
+                addCopyBar(session, playerId, false);
+            }
+        }
+        return session;
+    }
+
+    /** 主线程：给单个玩家挂一条进度条（joiner=true 用「游戏地图正在加载中 (x%)，请稍候...」样式）。 */
+    private static void addCopyBar(CopySession session, UUID playerId, boolean joiner) {
+        if (session == null || session.finished || session.bars.containsKey(playerId)) {
+            return;
+        }
+        ServerPlayer player = session.server.getPlayerList().getPlayer(playerId);
+        if (player == null) {
+            return;
+        }
+        int percent = session.percent();
+        ServerBossEvent bar = new ServerBossEvent(copyBarTitle(session, joiner, percent),
+                BossEvent.BossBarColor.BLUE, BossEvent.BossBarOverlay.PROGRESS);
+        bar.setProgress(Math.max(0.0F, Math.min(1.0F, percent / 100.0F)));
+        bar.addPlayer(player);
+        session.bars.put(playerId, bar);
+        session.joinerStyle.put(playerId, joiner);
+    }
+
+    private static Component copyBarTitle(CopySession session, boolean joiner, int percent) {
+        var room=RoomManager.at(session.key);
+        if(room!=null) return BrText.of("正在生成房间 #"+room.roomIndex+" · "+room.mapId+" ("+percent+"%)");
+        if (joiner) {
+            return BrText.of("游戏地图正在加载中 (" + percent + "%)，请稍候...");
+        }
+        return BrText.of("正在生成游戏维度... (" + percent + "%)");
+    }
+
+    /** 主线程（由 server.execute 投递）：刷新会话里所有进度条的宽度和百分比标题，顺带清掉已离线玩家的条。 */
+    private static void refreshCopyBars(CopySession session) {
+        if (session == null || session.finished) {
+            return;
+        }
+        int percent = session.percent();
+        for (Map.Entry<UUID, ServerBossEvent> entry : session.bars.entrySet()) {
+            UUID playerId = entry.getKey();
+            ServerBossEvent bar = entry.getValue();
+            if (session.server.getPlayerList().getPlayer(playerId) == null) {
+                bar.removeAllPlayers();
+                session.bars.remove(playerId);
+                session.joinerStyle.remove(playerId);
+                continue;
+            }
+            bar.setProgress(Math.max(0.0F, Math.min(1.0F, percent / 100.0F)));
+            bar.setName(copyBarTitle(session, Boolean.TRUE.equals(session.joinerStyle.get(playerId)), percent));
+        }
+    }
+
+    /** 主线程：复制结束——成功定格蓝条 100%「生成完毕！正在传送...」；失败变红并给观看者发红字。停留 2 秒后统一移除。 */
+    private static void completeCopySession(CopySession session, boolean success, String failMessage) {
+        if (session == null || session.finished) {
+            return;
+        }
+        session.finished = true;
+        session.holdTicks = COPY_BAR_HOLD_TICKS;
+        for (Map.Entry<UUID, ServerBossEvent> entry : session.bars.entrySet()) {
+            ServerBossEvent bar = entry.getValue();
+            if (success) {
+                bar.setProgress(1.0F);
+                bar.setName(BrText.of("生成完毕！正在传送..."));
+            } else {
+                bar.setColor(BossEvent.BossBarColor.RED);
+                bar.setProgress(Math.max(0.0F, Math.min(1.0F, session.percent() / 100.0F)));
+                bar.setName(BrText.of(failMessage));
+            }
+        }
+        if (!success) {
+            for (UUID playerId : session.bars.keySet()) {
+                ServerPlayer player = session.server.getPlayerList().getPlayer(playerId);
+                if (player != null) {
+                    player.displayClientMessage(
+                            BrText.mutable(failMessage).withStyle(ChatFormatting.RED), false);
+                }
+            }
+        }
+    }
+
+    /** 主线程 tick：完成/失败后的 2 秒停留期到点移除全部进度条；会话空了就注销。 */
+    private static void tickCopySessions() {
+        for (Map.Entry<ResourceKey<Level>, CopySession> entry : COPY_SESSIONS.entrySet()) {
+            CopySession session = entry.getValue();
+            if (!session.finished) {
+                continue;
+            }
+            if (session.holdTicks > 0) {
+                session.holdTicks--;
+                continue;
+            }
+            for (ServerBossEvent bar : session.bars.values()) {
+                bar.removeAllPlayers();
+            }
+            session.bars.clear();
+            session.joinerStyle.clear();
+            COPY_SESSIONS.remove(entry.getKey());
+        }
+    }
+
+    /** 主线程：玩家传送进维度 / 取消排队 / 离线时，撤掉他个人的进度条。 */
+    private static void releaseCopyBar(UUID playerId) {
+        if (playerId == null) {
+            return;
+        }
+        for (CopySession session : COPY_SESSIONS.values()) {
+            ServerBossEvent bar = session.bars.remove(playerId);
+            session.joinerStyle.remove(playerId);
+            if (bar != null) {
+                bar.removeAllPlayers();
+            }
+        }
+    }
+
+    /** 主线程：关服等场景立即整会话清条（玩家反正都散了，不留 2 秒停留）。 */
+    private static void dropCopySession(ResourceKey<Level> key) {
+        CopySession session = COPY_SESSIONS.remove(key);
+        if (session == null) {
+            return;
+        }
+        for (ServerBossEvent bar : session.bars.values()) {
+            bar.removeAllPlayers();
+        }
+        session.bars.clear();
+        session.joinerStyle.clear();
     }
 
     /** 主线程创建 ServerLevel 并注册到服务器（不含任何磁盘重 IO）。 */
@@ -532,8 +856,9 @@ public final class GameWorldManager {
                 .registryOrThrow(Registries.DIMENSION_TYPE)
                 .getHolderOrThrow(BuiltinDimensionTypes.OVERWORLD);
         ChunkGenerator generator = createVoidGenerator(server);
-        ServerLevelData properties = new ReadOnlyLevelData(
-                server.getWorldData().overworldData());
+        ServerLevelData properties = map.enableFrozenMode
+                ? new ReadOnlyLevelData.FrozenWeather(server.getWorldData().overworldData())
+                : new ReadOnlyLevelData(server.getWorldData().overworldData());
         MinecraftServerAccessor access = (MinecraftServerAccessor) server;
         ServerLevel world = new ServerLevel(
                 server,
@@ -554,8 +879,15 @@ public final class GameWorldManager {
         world.getChunkSource().setViewDistance(VIEW_DISTANCE);
         world.getChunkSource().setSimulationDistance(VIEW_DISTANCE);
         access.battleroyale$getWorlds().put(key, world);
-        BattleRoyaleMod.LOGGER.info("[BR-COPY-DIAG] 游戏维度 {} 已生成：按选区逐区块复制 {} 个区块，选区 X {}~{}，Z {}~{}，数据目录 {}",
-                key.location(), copied, map.minX, map.maxX, map.minZ, map.maxZ, STORAGE_ROOTS.get(key));
+        // [BR-COPY-DIAG] copied 的语义容易误读：这里是「本次新写了多少区块」，
+        // 值为 0 不代表地图是空的，而是上次已经复制完整（完成标记 + region 数据都在盘上），
+        // 本次直接复用没再写盘。日志里把两种情况分开写，免得被当成掉区块。
+        BattleRoyaleMod.LOGGER.info("[BR-COPY-DIAG] 游戏维度 {} 已生成：{}，选区 X {}~{}，Z {}~{}，数据目录 {}",
+                key.location(),
+                copied > 0
+                        ? "本次新复制 " + copied + " 个区块"
+                        : "本次未写盘（复用磁盘上已有数据，完成标记齐全）",
+                map.minX, map.maxX, map.minZ, map.maxZ, STORAGE_ROOTS.get(key));
         return world;
     }
 
@@ -573,28 +905,30 @@ public final class GameWorldManager {
         return new FlatLevelSource(config);
     }
 
-    /** 复制 import 存档里的 MTR 数据到 存档/mtr/battleroyale_game/&lt;mapId&gt;；返回复制的文件数。 */
+    /** 在创建世界之前，独立核验并复制本房间的 MTR 数据。 */
     private static int migrateMtr(MinecraftServer server, GameMap map, ResourceKey<Level> key) {
-        if (map.sourceArchivePath == null || map.sourceArchivePath.isBlank()) {
-            return 0;
+        return RoomMtrCopy.prepare(map.sourceArchivePath, mtrDir(server, key), key.location().toString());
+    }
+
+    /**
+     * [BR-MTR] 房间结束/取消后清掉该房间专属的 {@code mtr/battleroyale_game/<房间>/} 数据，
+     * 防止残留的线路/列车状态污染下一间同图房间。只可在维度已卸载之后调用；
+     * 失败只记日志、不抛异常。
+     */
+    public static void deleteRoomMtrData(MinecraftServer server, ResourceKey<Level> key) {
+        if (server == null || key == null || !isGameWorld(key)) {
+            return;
         }
-        Path source = Path.of(map.sourceArchivePath).resolve("mtr").resolve("minecraft").resolve("overworld");
-        if (!hasFiles(source)) {
-            return 0;
-        }
+        Path mtr = mtrDir(server, key);
         try {
-            Path target = mtrDir(server, key);
-            if (hasFiles(target)) {
-                BattleRoyaleMod.LOGGER.info("[GameWorld] MTR 目录已有数据，跳过复制：{}",
-                        target.toAbsolutePath().normalize());
-                return 0;
+            if (Files.exists(mtr)) {
+                deleteTree(mtr);
+                BattleRoyaleMod.LOGGER.info("[BR-MTR] 已清理房间 MTR 数据目录：{}",
+                        mtr.toAbsolutePath().normalize());
             }
-            int count = copyTree(source, target);
-            BattleRoyaleMod.LOGGER.info("游戏维度 {} MTR 数据迁移完成，共 {} 个文件", key.location(), count);
-            return count;
         } catch (IOException | RuntimeException e) {
-            BattleRoyaleMod.LOGGER.warn("游戏维度 MTR 数据迁移失败，跳过并继续", e);
-            return 0;
+            BattleRoyaleMod.LOGGER.warn("[BR-MTR] 清理房间 MTR 数据目录失败，忽略并继续：{}",
+                    mtr.toAbsolutePath().normalize(), e);
         }
     }
 
@@ -689,7 +1023,7 @@ public final class GameWorldManager {
         // 进入时同步一次物资点（HUD / 全屏地图按维度过滤显示）。
         LootPointsSync.sendTo(player, map);
         // 自动预加载：玩家真正落进游戏维度时检查底图，缺失就丢后台生成（绝不占主线程）。
-        ensureBaseImagePreloaded(world, map);
+        ensureBaseImagePreloaded(world, MapManager.INSTANCE.getMap(map.mapId));
         if (!match) {
             // 管理员进入游戏维度：发放物资点工具和出生岛工具。
             giveAdminTools(player);
@@ -748,29 +1082,75 @@ public final class GameWorldManager {
         }
     }
 
-    /** 开局传送落点：spawnAreaSet 时取出生岛水平中心 + 岛内地表顶部；否则取选区中心。 */
+    /**
+     * 等待阶段统一落点：出生岛圈选区域优先，其次是单点出生坐标，最后才是地图选区中心。
+     * 这里不读取 TDM 红蓝出生点；红蓝点只由 TDM 进入 RUNNING 或复活时使用。
+     */
     public static BlockPos matchLanding(GameMap map, ServerLevel world) {
-        int cx;
-        int cz;
         if (map.spawnAreaSet) {
-            cx = Math.floorDiv(Math.min(map.spawnMinX, map.spawnMaxX)
-                    + Math.max(map.spawnMinX, map.spawnMaxX), 2);
-            cz = Math.floorDiv(Math.min(map.spawnMinZ, map.spawnMaxZ)
-                    + Math.max(map.spawnMinZ, map.spawnMaxZ), 2);
-        } else {
-            cx = Math.floorDiv(Math.min(map.minX, map.maxX) + Math.max(map.minX, map.maxX), 2);
-            cz = Math.floorDiv(Math.min(map.minZ, map.maxZ) + Math.max(map.minZ, map.maxZ), 2);
+            int minX = Math.min(map.spawnMinX, map.spawnMaxX);
+            int maxX = Math.max(map.spawnMinX, map.spawnMaxX);
+            int minZ = Math.min(map.spawnMinZ, map.spawnMaxZ);
+            int maxZ = Math.max(map.spawnMinZ, map.spawnMaxZ);
+            int cx = Math.floorDiv(minX + maxX, 2);
+            int cz = Math.floorDiv(minZ + maxZ, 2);
+            BlockPos areaSpot = findSafeSurface(world, cx, cz, minX, maxX, minZ, maxZ);
+            if (areaSpot != null) {
+                return areaSpot;
+            }
         }
-        int y;
-        try {
-            y = world.getHeight(Heightmap.Types.MOTION_BLOCKING, cx, cz);
-        } catch (Throwable t) {
-            y = Math.max(64, world.getMinBuildHeight() + 4);
+        if (map.spawnSet && !map.spawnAreaSet) {
+            return new BlockPos(Mth.floor(map.spawnX), Mth.floor(map.spawnY), Mth.floor(map.spawnZ));
         }
-        if (y < world.getMinBuildHeight() + 1) {
-            y = Math.max(64, world.getMinBuildHeight() + 4);
+        int minX = Math.min(map.minX, map.maxX);
+        int maxX = Math.max(map.minX, map.maxX);
+        int minZ = Math.min(map.minZ, map.maxZ);
+        int maxZ = Math.max(map.minZ, map.maxZ);
+        int cx = Math.floorDiv(minX + maxX, 2);
+        int cz = Math.floorDiv(minZ + maxZ, 2);
+        BlockPos center = findSafeSurface(world, cx, cz, minX, maxX, minZ, maxZ);
+        if (center != null) {
+            return center;
         }
+        int y = Math.max(64, world.getMinBuildHeight() + 4);
         return new BlockPos(cx, y, cz);
+    }
+
+    /** 在指定范围内从中心向外找可站立的地表，避免落到边缘、虚空或方块内部。 */
+    private static BlockPos findSafeSurface(ServerLevel world, int centerX, int centerZ,
+                                            int minX, int maxX, int minZ, int maxZ) {
+        int maxRadius = Math.max(Math.max(centerX - minX, maxX - centerX),
+                Math.max(centerZ - minZ, maxZ - centerZ));
+        for (int radius = 0; radius <= maxRadius; radius++) {
+            for (int dx = -radius; dx <= radius; dx++) {
+                for (int dz = -radius; dz <= radius; dz++) {
+                    if (Math.max(Math.abs(dx), Math.abs(dz)) != radius) {
+                        continue;
+                    }
+                    int x = centerX + dx;
+                    int z = centerZ + dz;
+                    if (x < minX || x > maxX || z < minZ || z > maxZ
+                            || !world.hasChunk(x >> 4, z >> 4)) {
+                        continue;
+                    }
+                    int y;
+                    try {
+                        y = world.getHeight(Heightmap.Types.MOTION_BLOCKING, x, z);
+                    } catch (Throwable ignored) {
+                        continue;
+                    }
+                    BlockPos pos = new BlockPos(x, y, z);
+                    BlockPos floor = pos.below();
+                    if (y > world.getMinBuildHeight() && y < world.getMaxBuildHeight() - 1
+                            && world.getBlockState(floor).isFaceSturdy(world, floor, Direction.UP)
+                            && world.getBlockState(floor).getFluidState().isEmpty()
+                            && world.isEmptyBlock(pos) && world.isEmptyBlock(pos.above())) {
+                        return pos;
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     /** 离开游戏维度时把重生点也送回目标世界，避免玩家在主世界死亡还被传回游戏维度重生。 */
@@ -797,6 +1177,8 @@ public final class GameWorldManager {
         for (Set<UUID> waiters : WAITERS.values()) {
             waiters.remove(playerId);
         }
+        // [BR-COPY-PROGRESS] 退队 / 离线：他的复制进度条一并撤掉。
+        releaseCopyBar(playerId);
     }
 
     /**
@@ -858,20 +1240,8 @@ public final class GameWorldManager {
         if (server == null) {
             return;
         }
-        // 在摘除 ServerLevel 前保存全服区块，避免异步删除时仍有脏数据或文件句柄。
-        try {
-            boolean saved = server.saveAllChunks(false, true, false);
-            BattleRoyaleMod.LOGGER.info("[BR-RESET] saveAllChunks(false, true, false) 完成：{}", saved);
-        } catch (Throwable t) {
-            BattleRoyaleMod.LOGGER.error("[BR-RESET] saveAllChunks 失败，将继续卸载并记录删除结果", t);
-        }
         MinecraftServerAccessor access = (MinecraftServerAccessor) server;
-        List<ResourceKey<Level>> keys = new ArrayList<>();
-        for (ResourceKey<Level> key : access.battleroyale$getWorlds().keySet()) {
-            if (isGameWorld(key)) {
-                keys.add(key);
-            }
-        }
+        var keys=List.of(java.util.Objects.requireNonNull(RoomManager.current().dimension));
         ServerLevel overworld = server.overworld();
         for (ResourceKey<Level> key : keys) {
             ServerLevel world = access.battleroyale$getWorlds().get(key);
@@ -895,6 +1265,7 @@ public final class GameWorldManager {
                             passenger.getName().getString(), t.toString());
                 }
             }
+            if(!world.players().isEmpty()) throw new IllegalStateException("尚有玩家未离开房间");
             // 死亡箱：按台账清掉方块和内容（不掉到地上）。
             try {
                 com.paimeng.battleroyale.game.DeathChestManager.clearDeathChests(world);
@@ -933,36 +1304,6 @@ public final class GameWorldManager {
         com.paimeng.battleroyale.game.AirdropManager.clearTracking();
     }
 
-    /** 收集所有游戏维度 region / entities 目录下的区块数据文件（.mca 与外部区块流 .mcc），供重置线程删除。 */
-    public static List<Path> collectMatchMcaFiles(MinecraftServer server) {
-        List<Path> files = new ArrayList<>();
-        if (server == null) {
-            return files;
-        }
-        Path root = server.getWorldPath(LevelResource.ROOT).resolve(DIMENSION_NAMESPACE);
-        if (!Files.isDirectory(root)) {
-            return files;
-        }
-        try (Stream<Path> paths = Files.walk(root)) {
-            paths.filter(Files::isRegularFile)
-                    .filter(path -> {
-                        String name = path.getFileName().toString();
-                        // .mcc 是 1.18.2 的外部区块流文件：只清 .mca 会留下孤儿 .mcc，
-                        // 下一局读区块时就会出现 "c.x.z.mcc is not file" 那类报错。
-                        return name.endsWith(".mca") || name.endsWith(".mcc");
-                    })
-                    .filter(path -> {
-                        Path parent = path.getParent();
-                        String name = parent == null ? "" : parent.getFileName().toString();
-                        return "region".equals(name) || "entities".equals(name);
-                    })
-                    .forEach(files::add);
-        } catch (IOException e) {
-            BattleRoyaleMod.LOGGER.warn("[BR-RESET] 扫描游戏维度区块文件失败：{}", e.toString());
-        }
-        return files;
-    }
-
     /** 将地图文件删除任务提交到游戏维度专用 IO 线程，不阻塞服务端主线程。 */
     public static void runWorldIo(Runnable task) {
         IO_EXECUTOR.execute(task);
@@ -977,7 +1318,7 @@ public final class GameWorldManager {
         if (player == null || player.getServer() == null) {
             return false;
         }
-        MatchTeam team = MatchTeamManager.INSTANCE.teamOf(player.getUUID());
+        MatchTeam team = MatchTeamManager.current().teamOf(player.getUUID());
         if (team == null || team.getMapId() == null || team.getMapId().isBlank()) {
             return false;
         }
@@ -1065,7 +1406,7 @@ public final class GameWorldManager {
         if (map == null) {
             return "地图不存在：" + mapId;
         }
-        ResourceKey<Level> key = worldKey(mapId);
+        ResourceKey<Level> key = previewKey(mapId);
         if (server.getLevel(key) != null) {
             return "游戏维度还在加载中，删不掉旧数据。请先 manager game leave，退出存档重进后再执行 rebuild。";
         }
@@ -1142,6 +1483,7 @@ public final class GameWorldManager {
     /** 每 tick 由 MinecraftServerMixin 在主线程驱动：先进入就绪传送，再做选区边界检查，最后画光柱。 */
     public static void tick(MinecraftServer server) {
         currentServer = server;
+        tickCopySessions();
         tickPendingEnters(server);
         tickBoundary(server);
         tickMarkers(server);
@@ -1219,6 +1561,8 @@ public final class GameWorldManager {
             } else {
                 doTeleport(player, world, pending.map);
             }
+            // [BR-COPY-PROGRESS] 传送进维度成功：他的复制进度条使命完成，立即撤掉。
+            releaseCopyBar(pending.playerId);
         }
     }
 
@@ -1260,7 +1604,7 @@ public final class GameWorldManager {
                 // [BR-PLANE-BOUNDS] 航线阶段被坐标锁定在飞机上的玩家放行：
                 // 航线端点现在外延到选区外（PUBG 式进场/离场），每 tick 往回拽会
                 // 和 FlightManager 的坐标锁定互相拉扯，导致机上玩家来回瞬移。
-                if (FlightManager.INSTANCE.isPlaneLocked(player.getUUID())) {
+                if (RoomManager.call(player, () -> FlightManager.current().isPlaneLocked(player.getUUID()))) {
                     continue;
                 }
                 double x = player.getX();
@@ -1324,6 +1668,8 @@ public final class GameWorldManager {
      * </ol>
      */
     public static void onServerStopping() {
+        // [BR-MTR-LOAD] 关服：MTR 的 Main 会随之停止，这里只丢弃本模组持有的登记引用。
+        MtrRuntimeLoader.onServerStopping();
         MinecraftServer server = currentServer;
         try {
             if (server != null) {
@@ -1401,11 +1747,16 @@ public final class GameWorldManager {
             // [BR-WORLD-FIX] 全部静态集合彻底清空：任何一条残留都可能把上一个会话的
             // 强引用/路径带进下一个会话（单人档"退出到标题再进"是同一 JVM 换 server 实例，
             // static 是唯一跨会话的东西）。
+            RoomManager.shutdown();
             RETURNS.clear();
             PENDING_ENTERS.clear();
             PREPARING.clear();
             WAITERS.clear();
             MATCH_WAITERS.clear();
+            // [BR-COPY-PROGRESS] 关服收尾：所有复制进度条会话立即清干净，不留到下一个会话。
+            for (ResourceKey<Level> copyKey : new ArrayList<>(COPY_SESSIONS.keySet())) {
+                dropCopySession(copyKey);
+            }
             MapEditSession.SPAWN_SELECTIONS.clear();
             UNLOADING.clear();
             STORAGE_ROOTS.clear();
@@ -1445,7 +1796,7 @@ public final class GameWorldManager {
             ResourceKey<Level> boundKey = bound == null ? null : bound.dimension();
             if (boundKey != null && (isGameWorld(boundKey) || EditWorldManager.isEditWorld(boundKey))) {
                 ServerLevel boundWorld = bound instanceof ServerLevel sl ? sl : null;
-                if (!isInstanceAlive(boundWorld, boundKey) || boundWorld.getServer() != server) {
+                if (!isInstanceAlive(boundWorld, boundKey) || boundWorld.getServer() != server || !RoomManager.validLogin(player,boundKey)) {
                     BlockPos spawn = overworld.getSharedSpawnPos();
                     player.setServerLevel(overworld);
                     player.moveTo(spawn.getX() + 0.5, spawn.getY(), spawn.getZ() + 0.5,
@@ -1478,21 +1829,6 @@ public final class GameWorldManager {
         }
     }
 
-    // ==================================================================
-    // 工具方法（与 MtrDataMigrator 一致的目录复制逻辑）
-    // ==================================================================
-
-    private static boolean hasFiles(Path directory) {
-        if (!Files.isDirectory(directory)) {
-            return false;
-        }
-        try (Stream<Path> paths = Files.walk(directory)) {
-            return paths.anyMatch(Files::isRegularFile);
-        } catch (IOException e) {
-            return false;
-        }
-    }
-
     private static void deleteTree(Path root) throws IOException {
         try (Stream<Path> paths = Files.walk(root)) {
             List<Path> files = paths.sorted(Comparator.reverseOrder()).toList();
@@ -1503,23 +1839,6 @@ public final class GameWorldManager {
                 }
             }
         }
-    }
-
-    private static int copyTree(Path source, Path target) throws IOException {
-        int count = 0;
-        try (Stream<Path> paths = Files.walk(source)) {
-            List<Path> files = paths.filter(Files::isRegularFile).toList();
-            for (Path file : files) {
-                Path destination = target.resolve(source.relativize(file));
-                Path parent = destination.getParent();
-                if (parent != null) {
-                    Files.createDirectories(parent);
-                }
-                Files.copy(file, destination, StandardCopyOption.REPLACE_EXISTING);
-                count++;
-            }
-        }
-        return count;
     }
 
     public static MinecraftServer server() {

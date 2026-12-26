@@ -1,4 +1,5 @@
 package com.paimeng.battleroyale.network;
+import com.paimeng.battleroyale.match.RoomManager;
 
 import com.paimeng.battleroyale.BattleRoyaleMod;
 import net.fabricmc.fabric.api.networking.v1.PacketByteBufs;
@@ -45,7 +46,7 @@ public final class MatchRosterSync {
         if (server == null || payload == null) {
             return;
         }
-        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+        for (ServerPlayer player : RoomManager.players(server)) {
             sendTo(player, payload);
         }
     }

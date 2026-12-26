@@ -1,4 +1,5 @@
 package com.paimeng.battleroyale.util;
+import com.paimeng.battleroyale.match.RoomManager;
 
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
@@ -41,7 +42,7 @@ public final class BrText {
             return;
         }
         Component message = of(raw);
-        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+        for (ServerPlayer player : RoomManager.players(server)) {
             if (inGameWorld(player)) {
                 player.displayClientMessage(message, false);
             }

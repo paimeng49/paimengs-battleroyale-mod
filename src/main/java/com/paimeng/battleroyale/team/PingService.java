@@ -81,7 +81,10 @@ public final class PingService {
                     } catch (RuntimeException e) {
                         return;                       // 脏包：丢弃，不踢人
                     }
-                    handle(server, player, request);
+                    var origin=player.level().dimension();
+                    server.execute(() -> {
+                        if(player.level().dimension()==origin) com.paimeng.battleroyale.match.RoomManager.run(player, () -> handle(server,player,request));
+                    });
                 });
     }
 
@@ -95,6 +98,12 @@ public final class PingService {
 
         UUID playerId = player.getUUID();
 
+        // 1.5) 地图点击标点（fromMap）：类型在服务端再次强制为 WAYPOINT——
+        //      "点地图标敌人"在任何客户端上都发不出来。距离校验对它豁免
+        //      （地图点的全图范围本来就可能超 128 格），冷却与维度闸门不变。
+        boolean fromMap = request.fromMap();
+        PingType type = fromMap ? PingType.WAYPOINT : request.type();
+
         // 2) 冷却检查
         long now = System.currentTimeMillis();
         Long last = lastPingAt.get(playerId);
@@ -104,42 +113,45 @@ public final class PingService {
         }
 
         // 3) 距离检查（水平面，和毒圈判定同一套路；Y 不算——隔着山朝天上标记要能过）
-        double dx = request.x() - player.getX();
-        double dz = request.z() - player.getZ();
-        if (Math.hypot(dx, dz) > MAX_DISTANCE) {
-            player.displayClientMessage(BrText.mutable("标点超出 " + (int) MAX_DISTANCE + " 格范围，没发出去。")
-                    .withStyle(ChatFormatting.RED), false);
-            return;
+        //    地图点击豁免：见 1.5。改包谎称 fromMap 也只是发一个普通路标点，无利可图。
+        if (!fromMap) {
+            double dx = request.x() - player.getX();
+            double dz = request.z() - player.getZ();
+            if (Math.hypot(dx, dz) > MAX_DISTANCE) {
+                player.displayClientMessage(BrText.mutable("标点超出 " + (int) MAX_DISTANCE + " 格范围，没发出去。")
+                        .withStyle(ChatFormatting.RED), false);
+                return;
+            }
         }
 
         lastPingAt.put(playerId, now);
 
         // 4) 发聊天 + 发标记：消息文案写死在 PingType 里，正文绿色高亮
         // [BR-MATCHTEAM 模块四] 标点按本局 MatchTeam 座次表广播；大厅 / 未开局自动回退大厅队。
-        boolean hasTeam = MatchTeamManager.INSTANCE.hasTeamView(playerId);
-        java.util.List<UUID> memberIds = MatchTeamManager.INSTANCE.memberIdsIncludingSelf(playerId);
+        boolean hasTeam = MatchTeamManager.current().hasTeamView(playerId);
+        java.util.List<UUID> memberIds = MatchTeamManager.current().memberIdsIncludingSelf(playerId);
         String initiatorName = player.getGameProfile().getName();
-        int memberNumber = MatchTeamManager.INSTANCE.squadIndexOf(playerId);
-        MutableComponent content = BrText.mutable(request.type().fixedText()).withStyle(ChatFormatting.GREEN);
+        int memberNumber = MatchTeamManager.current().squadIndexOf(playerId);
+        MutableComponent content = BrText.mutable(type.fixedText()).withStyle(ChatFormatting.GREEN);
         MutableComponent message = TeamMessageSender.buildTeamMessage(player, content);
 
         if (hasTeam) {
             // 聊天（绿色高亮 + 经验拾取提示音）+ 世界标记，队友全员（含发起者本人）
             TeamMessageSender.sendToTeam(player, message, true);
             PingSync.sendShowToMembers(memberIds, server, request.x(), request.y(), request.z(),
-                    request.type(), Math.max(0, memberNumber), playerId, initiatorName);
+                    type, Math.max(0, memberNumber), playerId, initiatorName);
         } else {
             // 降级：没有队伍，消息（含经验球提示音）和标记都只发发起者本人
             TeamMessageSender.sendToSelf(player, message);
             PingSync.sendShowTo(player, request.x(), request.y(), request.z(),
-                    request.type(), 0, playerId, initiatorName);
+                    type, 0, playerId, initiatorName);
             player.displayClientMessage(BrText.mutable("（你还没有队伍，这条标点只有你自己看得见。"
                     + "建队：/paimengmods br team create）").withStyle(ChatFormatting.GRAY), false);
         }
 
-        BattleRoyaleMod.LOGGER.info("标点: {} 在 ({}, {}, {}) 发了一个 {} 标记",
+        BattleRoyaleMod.LOGGER.info("标点: {} 在 ({}, {}, {}) 发了一个 {} 标记{}",
                 initiatorName, (int) request.x(), (int) request.y(), (int) request.z(),
-                request.type().name());
+                type.name(), fromMap ? "（地图点击）" : "");
     }
 
     /** 玩家断线时清掉他的冷却记录（复用 TeamManager 的断线钩子调用）。 */

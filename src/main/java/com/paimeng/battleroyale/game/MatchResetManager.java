@@ -1,4 +1,5 @@
 package com.paimeng.battleroyale.game;
+import com.paimeng.battleroyale.match.RoomManager;
 
 import com.paimeng.battleroyale.BattleRoyaleMod;
 import com.paimeng.battleroyale.event.GameStateChangedEvent;
@@ -21,7 +22,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 /** 地图重置生命周期：结算展示结束后卸载维度、异步删除旧区块并显示进度。 */
 public final class MatchResetManager {
 
-    public static final MatchResetManager INSTANCE = new MatchResetManager();
+    public static MatchResetManager current() { return RoomManager.service(MatchResetManager.class, MatchResetManager::new); }
     /** 吃鸡后 8 秒结算倒计时，结束后进入地图安全重置。 */
     public static final int RESET_DELAY_TICKS = GameRules.ENDED_RESET_TICKS;
     private static final int DELETE_BATCH_SIZE = 10;
@@ -53,8 +54,8 @@ public final class MatchResetManager {
     }
 
     public void tick(MinecraftServer server) {
-        if (bossBar != null && GameManager.INSTANCE.getPhase() == GamePhase.RESETTING) {
-            for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+        if (bossBar != null && GameManager.current().getPhase() == GamePhase.RESETTING) {
+            for (ServerPlayer player : RoomManager.players(server)) {
                 bossBar.addPlayer(player);
             }
         }
@@ -63,13 +64,13 @@ public final class MatchResetManager {
                 // 每 2 秒播报一次：8、6、4、2 秒后重置并返回大厅。
                 if (ticksLeft % (2 * GameRules.TICKS_PER_SECOND) == 0) {
                     int secondsLeft = ticksLeft / GameRules.TICKS_PER_SECOND;
-                    BrText.broadcast(server, "服务器将在 " + secondsLeft + " 秒后重置并返回大厅...");
+                    BrText.broadcast(server, "本房间将在 " + secondsLeft + " 秒后重置并返回大厅...");
                 }
                 ticksLeft--;
             } else {
                 ticksLeft = -1;
-                if (GameManager.INSTANCE.getPhase() == GamePhase.ENDED) {
-                    GameManager.INSTANCE.beginReset(server);
+                if (GameManager.current().getPhase() == GamePhase.ENDED) {
+                    GameManager.current().beginReset(server);
                 }
             }
         }
@@ -79,7 +80,8 @@ public final class MatchResetManager {
             } else {
                 completeTicksLeft = -1;
                 removeBossBar();
-                GameManager.INSTANCE.finishReset(server);
+                GameManager.current().finishReset(server);
+                RoomManager.retire(RoomManager.current());
             }
         }
     }
@@ -89,11 +91,13 @@ public final class MatchResetManager {
             return;
         }
         resetStarted = true;
+        var room = RoomManager.current();
+        room.state=com.paimeng.battleroyale.match.MatchRoom.State.RESETTING;
         createBossBar(server);
         BattleRoyaleMod.LOGGER.info("[BR-RESET] 开始卸载游戏维度并准备异步删除区块文件（.mca/.mcc）");
 
         try {
-            List<ServerPlayer> snapshot = new ArrayList<>(server.getPlayerList().getPlayers());
+            List<ServerPlayer> snapshot = new ArrayList<>(RoomManager.players(server));
             for (ServerPlayer player : snapshot) {
                 if (GameWorldManager.isGameWorld(player.level().dimension())) {
                     String error = GameWorldManager.leave(player);
@@ -103,12 +107,12 @@ public final class MatchResetManager {
                     }
                 }
             }
-            InventoryIsolation.INSTANCE.sweepOnlineOutsideGameWorld(server);
-            WarmupManager.INSTANCE.cancelCountdown(server);
-            WarmupManager.INSTANCE.reset();
-            FlightManager.INSTANCE.endMatch(server);
-            DownedManager.INSTANCE.reset(server);
-            MatchTeamManager.INSTANCE.disband(server);
+
+            WarmupManager.current().cancelCountdown(server);
+            WarmupManager.current().reset();
+            FlightManager.current().endMatch(server);
+            DownedManager.current().reset(server);
+            MatchTeamManager.current().disband(server);
             GameWorldManager.unloadMatchWorlds(server);
         } catch (Throwable t) {
             BattleRoyaleMod.LOGGER.error("[BR-RESET] 卸载游戏维度失败", t);
@@ -116,54 +120,36 @@ public final class MatchResetManager {
             return;
         }
 
-        List<Path> files = GameWorldManager.collectMatchMcaFiles(server);
-        if (files.isEmpty()) {
-            completeReset(server, 0, 0);
-            return;
-        }
-        int total = files.size();
-        AtomicInteger deleted = new AtomicInteger();
-        AtomicInteger failed = new AtomicInteger();
+        Path root=GameWorldManager.dimensionRoot(server,room.dimension);
         GameWorldManager.runWorldIo(() -> {
-            for (int start = 0; start < files.size(); start += DELETE_BATCH_SIZE) {
-                int end = Math.min(start + DELETE_BATCH_SIZE, files.size());
-                for (int i = start; i < end; i++) {
-                    Path path = files.get(i);
-                    try {
-                        boolean removed = Files.deleteIfExists(path);
-                        if (removed) {
-                            deleted.incrementAndGet();
-                            BattleRoyaleMod.LOGGER.info("[BR-RESET] 已删除区块文件：{}", path);
-                        } else {
-                            failed.incrementAndGet();
-                            BattleRoyaleMod.LOGGER.warn("[BR-RESET] 区块文件不存在或未删除：{}", path);
-                        }
-                    } catch (IOException e) {
-                        failed.incrementAndGet();
-                        BattleRoyaleMod.LOGGER.error("[BR-RESET] 删除区块文件时发生 IOException：{}", path, e);
-                    }
+            try {
+                List<Path> files;
+                try(var walk=Files.walk(root)) { files=walk.sorted(java.util.Comparator.reverseOrder()).toList(); }
+                int total=files.size();
+                for(int i=0;i<total;i++) {
+                    Files.deleteIfExists(files.get(i));
+                    int done=i+1;
+                    if(done%DELETE_BATCH_SIZE==0) server.execute(()->updateProgress(server,done,total));
                 }
-                int count = deleted.get();
-                server.execute(() -> updateProgress(server, count, total));
+                server.execute(()->completeReset(server,total,total));
+            } catch(Exception e) {
+                BattleRoyaleMod.LOGGER.error("清理房间目录失败 {}",root,e);
+                server.execute(()->RoomManager.with(room,()->{finishResetWithError(server);return null;}));
+            } finally {
+                // [BR-MTR] 房间重置时同步删掉本房间的 mtr/battleroyale_game/<房间>/ 数据，
+                // 防止线路/列车状态残留污染下一间同图房间；失败只记日志不影响重置收尾。
+                GameWorldManager.deleteRoomMtrData(server, room.dimension);
             }
-            server.execute(() -> {
-                List<Path> leftovers = GameWorldManager.collectMatchMcaFiles(server);
-                if (!leftovers.isEmpty()) {
-                    BattleRoyaleMod.LOGGER.error("[BR-RESET] 删除完成后仍有 {} 个区块文件（.mca/.mcc）残留：{}",
-                            leftovers.size(), leftovers);
-                }
-                BattleRoyaleMod.LOGGER.info("[BR-RESET] 删除汇总：成功 {}，失败/不存在 {}，总数 {}", 
-                        deleted.get(), failed.get(), total);
-                completeReset(server, deleted.get(), total);
-            });
         });
     }
 
+    private int roomNumber;
     private void createBossBar(MinecraftServer server) {
-        bossBar = new ServerBossEvent(Component.literal("正在重置游戏地图... (0%)"),
+        roomNumber=RoomManager.current().roomIndex;
+        bossBar = new ServerBossEvent(Component.literal("正在重置房间 #"+roomNumber+" ... (0%)"),
                 BossEvent.BossBarColor.RED, BossEvent.BossBarOverlay.PROGRESS);
         bossBar.setProgress(0.0F);
-        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+        for (ServerPlayer player : RoomManager.players(server)) {
             bossBar.addPlayer(player);
         }
     }
@@ -174,7 +160,7 @@ public final class MatchResetManager {
         }
         int percent = total <= 0 ? 100 : Math.min(100, deleted * 100 / total);
         bossBar.setProgress(Math.max(0.0F, Math.min(1.0F, deleted / (float) Math.max(1, total))));
-        bossBar.setName(Component.literal("正在重置游戏地图... (" + percent + "%)"));
+        bossBar.setName(Component.literal("正在重置房间 #"+roomNumber+" ... (" + percent + "%)"));
     }
 
     private void completeReset(MinecraftServer server, int deleted, int total) {
@@ -191,7 +177,8 @@ public final class MatchResetManager {
         if (bossBar != null) {
             bossBar.setName(Component.literal("地图重置失败，请查看服务器日志。"));
         }
-        completeTicksLeft = COMPLETE_DISPLAY_TICKS;
+        if(server.getLevel(RoomManager.current().dimension)!=null) { RoomManager.current().state=com.paimeng.battleroyale.match.MatchRoom.State.FAILED; removeBossBar(); }
+        else completeTicksLeft = COMPLETE_DISPLAY_TICKS;
     }
 
     private void removeBossBar() {

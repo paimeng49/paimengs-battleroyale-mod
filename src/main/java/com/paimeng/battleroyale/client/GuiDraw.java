@@ -78,6 +78,9 @@ public final class GuiDraw {
         int blue = color & 0xFF;
         Matrix4f matrix = matrices.last().pose();
         RenderSystem.setShader(GameRenderer::getPositionColorShader);
+        // [BR-MAP-COLOR] 每次落笔前复位颜色乘子：别的模组（光影/UI 框架）把
+        // ShaderColor / BlendFunc 改残时，小地图与 HUD 不会跟着变暗或反色。
+        RenderSystem.setShaderColor(1.0F, 1.0F, 1.0F, 1.0F);
         RenderSystem.enableBlend();
         RenderSystem.defaultBlendFunc();
         BufferBuilder buffer = Tesselator.getInstance().getBuilder();
@@ -101,6 +104,9 @@ public final class GuiDraw {
         int blue = color & 0xFF;
         Matrix4f matrix = matrices.last().pose();
         RenderSystem.setShader(GameRenderer::getPositionColorShader);
+        // [BR-MAP-COLOR] 每次落笔前复位颜色乘子：别的模组（光影/UI 框架）把
+        // ShaderColor / BlendFunc 改残时，小地图与 HUD 不会跟着变暗或反色。
+        RenderSystem.setShaderColor(1.0F, 1.0F, 1.0F, 1.0F);
         RenderSystem.enableBlend();
         RenderSystem.defaultBlendFunc();
         BufferBuilder buffer = Tesselator.getInstance().getBuilder();

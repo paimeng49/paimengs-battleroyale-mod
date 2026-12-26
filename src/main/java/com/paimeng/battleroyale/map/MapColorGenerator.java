@@ -112,6 +112,11 @@ public final class MapColorGenerator {
         return mapId != null && RUNNING.contains(mapId);
     }
 
+    /** [BR-LAG] 是否有任意地图正在后台扫描生成底图（给卡顿探针用）。 */
+    public static boolean isGeneratingAny() {
+        return !RUNNING.isEmpty();
+    }
+
     /** 兼容旧调用：默认分批与内存阈值、无 ActionBar 观众。 */
     public static String generateMapImage(GameMap map) {
         return generateMapImage(map, null, DEFAULT_BATCH_SIZE, DEFAULT_MEMORY_LIMIT_MB);
@@ -365,9 +370,29 @@ public final class MapColorGenerator {
         } catch (Throwable ignored) {
             return COLOR_FALLBACK_GRAY;
         }
-        return (mapColor == null || mapColor == MapColor.NONE || mapColor.calculateRGBColor(net.minecraft.world.level.material.MapColor.Brightness.NORMAL) == 0)
-                ? COLOR_FALLBACK_GRAY
-                : mapColor.calculateRGBColor(net.minecraft.world.level.material.MapColor.Brightness.NORMAL) & 0xFFFFFF;
+        if (mapColor == null || mapColor == MapColor.NONE) {
+            return COLOR_FALLBACK_GRAY;
+        }
+        int rgb = vanillaMapColorToRgb(mapColor);
+        return rgb == 0 ? COLOR_FALLBACK_GRAY : rgb;
+    }
+
+    /**
+     * [BR-MAP-R229] 把原版 {@link MapColor#calculateRGBColor} 的结果拆包重装成
+     * 标准 {@code 0xRRGGBB}。
+     *
+     * <p>实机验证 + 1.20.1 原版字节码复核：该方法返回的整数是 ABGR 打包
+     * （{@code 0xFFBBGGRR}——真红在最低字节、真蓝在第 16~23 位），并不是名字暗示的
+     * {@code 0xAARRGGBB}。旧代码直接 {@code & 0xFFFFFF} 当标准 RGB 塞进色板，
+     * 红蓝在数据源头就已互换，客户端无论怎么打包水都会显示成红色。
+     * 原版地图物品没出问题，只因为它把这个 ABGR 值原样喂给 NativeImage（负负得正）。
+     */
+    private static int vanillaMapColorToRgb(MapColor mapColor) {
+        int packed = mapColor.calculateRGBColor(net.minecraft.world.level.material.MapColor.Brightness.NORMAL) & 0xFFFFFF;
+        int r = packed & 0xFF;
+        int g = (packed >>> 8) & 0xFF;
+        int b = (packed >>> 16) & 0xFF;
+        return (r << 16) | (g << 8) | b;
     }
 
     private static int usedMemoryMb() {

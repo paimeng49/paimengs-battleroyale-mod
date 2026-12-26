@@ -19,7 +19,7 @@ import net.minecraft.server.level.ServerPlayer;
  *       淘汰名册、全队覆灭与排名结算全部照常触发。</li>
  * </ul>
  */
-public record PlayerEliminatedEvent(ServerPlayer player, DamageSource source, ServerPlayer killer,
+public record PlayerEliminatedEvent(net.minecraft.world.entity.LivingEntity player, DamageSource source, net.minecraft.world.entity.LivingEntity killer,
                                     boolean bleedout, boolean desert, boolean voluntaryQuit,
                                     MinecraftServer server) {
 }

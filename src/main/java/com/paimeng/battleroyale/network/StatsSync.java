@@ -1,4 +1,5 @@
 package com.paimeng.battleroyale.network;
+import com.paimeng.battleroyale.match.RoomManager;
 
 import com.paimeng.battleroyale.BattleRoyaleMod;
 import net.fabricmc.fabric.api.networking.v1.PacketByteBufs;
@@ -19,7 +20,7 @@ public final class StatsSync {
         if (server == null || payload == null) {
             return;
         }
-        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+        for (ServerPlayer player : RoomManager.players(server)) {
             sendTo(player, payload);
         }
     }
@@ -35,6 +36,13 @@ public final class StatsSync {
         buf.writeVarInt(payload.remainingPlayers());
         buf.writeVarInt(payload.remainingTeams()); // [BR-MATCHTEAM] 存活队伍数（-1 = 大厅不画）
         buf.writeVarInt(payload.kills());
+        buf.writeVarInt(payload.initialTotal());
+        if (payload.roomDimension() != null) {
+            buf.writeUtf(payload.modeId());
+            buf.writeResourceLocation(payload.roomDimension());
+            buf.writeVarInt(payload.redKills());
+            buf.writeVarInt(payload.blueKills());
+        }
         return buf;
     }
 
@@ -42,7 +50,11 @@ public final class StatsSync {
         try {
             int players = buf.readVarInt();
             int teams = buf.readVarInt();
-            return new StatsSyncPayload(players, teams, Math.max(0, buf.readVarInt()));
+            int kills = Math.max(0, buf.readVarInt());
+            int total = buf.isReadable() ? buf.readVarInt() : 0;
+            if (!buf.isReadable()) return new StatsSyncPayload(players, teams, kills, total, "", null, 0, 0);
+            return new StatsSyncPayload(players, teams, kills, total, buf.readUtf(), buf.readResourceLocation(),
+                    Math.max(0, buf.readVarInt()), Math.max(0, buf.readVarInt()));
         } catch (RuntimeException e) {
             return StatsSyncPayload.empty();
         }

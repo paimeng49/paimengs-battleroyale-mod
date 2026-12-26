@@ -1,5 +1,9 @@
 package com.paimeng.battleroyale;
 
+import com.paimeng.battleroyale.game.mode.AssaultMode;
+import com.paimeng.battleroyale.game.mode.AssaultObjective;
+import com.paimeng.battleroyale.match.RoomManager;
+
 import com.paimeng.battleroyale.config.GameModeStore;
 import com.paimeng.battleroyale.config.QuickChatStore;
 import com.paimeng.battleroyale.command.BrCommand;
@@ -28,6 +32,8 @@ import com.paimeng.battleroyale.game.VictoryFireworks;
 import com.paimeng.battleroyale.config.BroadcastStore;
 import com.paimeng.battleroyale.network.TeamChat;
 import com.paimeng.battleroyale.network.ZoneSync;
+import com.paimeng.battleroyale.network.RedZoneSync;
+import com.paimeng.battleroyale.zone.RedZoneManager;
 import com.paimeng.battleroyale.network.FlightSync;
 import com.paimeng.battleroyale.team.MatchTeamManager;
 import com.paimeng.battleroyale.map.EditWorldManager;
@@ -47,6 +53,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.fabricmc.fabric.api.command.v1.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.entity.event.v1.ServerPlayerEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.fabricmc.fabric.api.event.player.AttackEntityCallback;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -78,6 +85,8 @@ public final class BattleRoyaleMod implements ModInitializer {
 
     @Override
     public void onInitialize() {
+        com.paimeng.battleroyale.game.FuelCampfire.register();
+        net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents.SERVER_STOPPING.register(com.paimeng.battleroyale.game.FrozenMode::stop);
         BroadcastStore.loadOrCreate();
         // [BR-MTR2] C-130 已数据化：不再生成/注册任何实体，位置由 FlightManager
         // 每 tick 计算并经 flight_tick 通道同步，客户端纯函数渲染（见 C130WorldRenderer）。
@@ -86,19 +95,32 @@ public final class BattleRoyaleMod implements ModInitializer {
         //    而不是往 GameManager / ZoneManager 里塞代码。
         EventBus bus = EventBus.INSTANCE;
         bus.subscribe(GameStateChangedEvent.class, BattleRoyaleMod::onGameStateChanged);
-        // br start 成功后进入 PREPARING；这里先完成野排匹配，预留的出生点传送可在后续流程执行。
+        // manager start（或人数达标自动开局）成功后进入 PREPARING；这里先完成野排匹配，预留的出生点传送可在后续流程执行。
         bus.subscribe(GameStateChangedEvent.class, BattleRoyaleMod::onMatchmakingStateChanged);
         bus.subscribe(ZoneStageChangedEvent.class, BattleRoyaleMod::onZoneStageChanged);
         // [BR-AIRDROP 模块三] 毒圈进入配置阶段（默认第 2、4 阶段）时拉起空投 C-130。
         bus.subscribe(ZoneStageChangedEvent.class,
-                com.paimeng.battleroyale.game.AirdropManager.INSTANCE::onZoneStageChanged);
+                event -> com.paimeng.battleroyale.game.AirdropManager.current().onZoneStageChanged(event));
         bus.subscribe(TeamCreatedEvent.class, BattleRoyaleMod::onTeamCreated);
         bus.subscribe(PlayerJoinedTeamEvent.class, BattleRoyaleMod::onPlayerJoinedTeam);
         bus.subscribe(PlayerLeftTeamEvent.class, BattleRoyaleMod::onPlayerLeftTeam);
         // [BR-TEAMHUD] 淘汰事件 → MatchTeamManager 本局名册登记 + 全队 HUD 状态联动
         // （该成员立刻变灰色删除线；掉线重连恢复也按这份名册判定"继续打还是观战"）。
         bus.subscribe(PlayerEliminatedEvent.class,
-                event -> MatchTeamManager.INSTANCE.onPlayerEliminated(event));
+                event -> MatchTeamManager.current().onPlayerEliminated(event));
+        bus.subscribe(PlayerEliminatedEvent.class, event -> {
+            if (event.player() instanceof net.minecraft.server.level.ServerPlayer player) {
+                StatsManager.current().onEliminated(player, event.source());
+            } else {
+                StatsManager.current().onEliminated(event.player(), event.source());
+            }
+        });
+        bus.subscribe(PlayerEliminatedEvent.class, event -> {
+            var room = RoomManager.current();
+            if (room.dimension != null && room.phase() == GamePhase.RUNNING) {
+                room.mode().onPlayerEliminated(room, event.player(), event.killer());
+            }
+        });
         // 本局统计（剩余存活人数 + 个人击杀数）：进入 RUNNING 时按名单初始化，
         // 离开 RUNNING 时清空并通知客户端收起 HUD。作为独立订阅者挂载，
         // 不改状态机 / 毒圈 / 队伍的现有逻辑。
@@ -108,23 +130,29 @@ public final class BattleRoyaleMod implements ModInitializer {
         bus.subscribe(GameStateChangedEvent.class, BattleRoyaleMod::onFlightStateChanged);
         // [BR-GAMEMODE] 模块一：游戏模式状态机——等待区→冒险、航线/正式局→生存、
         // 淘汰→旁观；进维度记原模式、离开（回大厅/结算/强停）统一恢复。
-        bus.subscribe(GameStateChangedEvent.class, GameModeManager.INSTANCE::onPhaseChanged);
+        bus.subscribe(GameStateChangedEvent.class, event -> GameModeManager.INSTANCE.onPhaseChanged(event));
         // [BR-KILLFEED] 模块二：千人千面击杀播报。必须注册在
         // MatchTeamManager.onPlayerEliminated（上面）之后：先更新本局淘汰名册，
         // 播报的全队覆灭判定与音效才读得到最终状态。
-        bus.subscribe(PlayerDownedEvent.class, KillFeed.INSTANCE::onPlayerDowned);
-        bus.subscribe(PlayerEliminatedEvent.class, KillFeed.INSTANCE::onPlayerEliminated);
+        bus.subscribe(PlayerDownedEvent.class, event -> KillFeed.current().onPlayerDowned(event));
+        bus.subscribe(PlayerEliminatedEvent.class, event -> KillFeed.current().onPlayerEliminated(event));
         // [BR-SETTLE] 模块三：淘汰行动栏提示 / 存活 3 队前三 Title / 最后 1 队吃鸡 Title。
-        bus.subscribe(PlayerEliminatedEvent.class, SettlementNotifier.INSTANCE::onPlayerEliminated);
-        bus.subscribe(GameStateChangedEvent.class, SettlementNotifier.INSTANCE::onGameStateChanged);
+        bus.subscribe(PlayerEliminatedEvent.class, event -> SettlementNotifier.current().onPlayerEliminated(event));
+        bus.subscribe(GameStateChangedEvent.class, event -> {
+            if (!AssaultMode.directCombat()) SettlementNotifier.current().onGameStateChanged(event);
+        });
         bus.subscribe(GameStateChangedEvent.class, event -> {
             if (event.to() == GamePhase.PREPARING) {
-                KillFeed.INSTANCE.resetMatchState();
+                KillFeed.current().resetMatchState();
             }
         });
-        // [BR-RESET] 模块三第 4 条：进入 ENDED（自然结算或 br stop 强停）后
+        // [BR-RESET] 模块三第 4 条：进入 ENDED（自然结算或 manager stop 强停）后
         // 8 秒倒计时后执行安全重置（倒计时由下方 tick 驱动）。
-        bus.subscribe(GameStateChangedEvent.class, MatchResetManager.INSTANCE::onGameStateChanged);
+        bus.subscribe(GameStateChangedEvent.class, com.paimeng.battleroyale.game.mode.TeamDeathmatch::onPhaseChanged);
+        bus.subscribe(GameStateChangedEvent.class, com.paimeng.battleroyale.game.mode.TdmTeleportEffects::onPhaseChanged);
+        bus.subscribe(GameStateChangedEvent.class, AssaultObjective::onPhaseChanged);
+        bus.subscribe(GameStateChangedEvent.class, AssaultMode::onPhaseChanged);
+        bus.subscribe(GameStateChangedEvent.class, event -> MatchResetManager.current().onGameStateChanged(event));
 
         // 2) 指令注册。
         // [UPGRADE] 1.19+ 改为 net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback，
@@ -132,40 +160,49 @@ public final class BattleRoyaleMod implements ModInitializer {
         CommandRegistrationCallback.EVENT.register(
                 (dispatcher, dedicated) -> BrCommand.register(dispatcher));
 
+        // [BR-LAG] 联机排障：记录每个服务端 tick 的耗时，卡住超过 1 秒就在日志里写明
+        // "当时玩家几个、在复制区块还是生成底图"——联机掉线时用来区分是房主卡住还是没连上。
+        ServerTickEvents.START_SERVER_TICK.register(
+                com.paimeng.battleroyale.network.NetLagWatchdog::onTickStart);
+        ServerTickEvents.END_SERVER_TICK.register(
+                com.paimeng.battleroyale.network.NetLagWatchdog::onTickEnd);
         // 3) 服务端 tick：驱动状态机的自动切换检测 + 毒圈推进与圈外伤害结算（主线程执行）。
-        ServerTickEvents.END_SERVER_TICK.register(GameManager.INSTANCE::tick);
-        ServerTickEvents.END_SERVER_TICK.register(ZoneManager.INSTANCE::tick);
-        ServerTickEvents.END_SERVER_TICK.register(DownedManager.INSTANCE::tick);
-        // 开局热身：300 秒倒计时推进（服务端主线程，绝不用主线程死循环 sleep）。
-        ServerTickEvents.END_SERVER_TICK.register(WarmupManager.INSTANCE::tick);
-        // [BR-FLIGHT] 航线推进：玩家跟随插值、跳伞落地检测（同一主线程驱动）。
-        ServerTickEvents.END_SERVER_TICK.register(FlightManager.INSTANCE::tick);
-        // [BR-NAMETAG] 花名册周期重播（兜底中途进服 / 丢包的客户端），主线程驱动。
-        ServerTickEvents.END_SERVER_TICK.register(MatchTeamManager.INSTANCE::tick);
-        ServerTickEvents.END_SERVER_TICK.register(VictoryFireworks.INSTANCE::tick);
-        // [BR-MINIMAP] 队友坐标每 5 tick 定向同步到本队成员（含观战者）。
-        ServerTickEvents.END_SERVER_TICK.register(com.paimeng.battleroyale.network.TeammatePosSync::tick);
-        // [r149 MEDICAL 模块二] 医疗物品移速加成（能量饮料 / 止痛药）到期自动摘除。
-        ServerTickEvents.END_SERVER_TICK.register(
-                com.paimeng.battleroyale.item.SpeedBoostManager::tick);
-        // [BR-RESET] 进入 ENDED 后 8 秒安全重置：全员回主世界 + 清维度实体/死亡箱 +
-        // 安全卸载游戏维度（region 文件保留，下局重新实例化）。
-        ServerTickEvents.END_SERVER_TICK.register(MatchResetManager.INSTANCE::tick);
-        // [BR-LOOT 模块二] 服务端主线程每 tick 推进开局全图预铺（异步扫描器只负责找点）。
-        ServerTickEvents.END_SERVER_TICK.register(
-                com.paimeng.battleroyale.game.LootSpawner.INSTANCE::tick);
-        // [BR-AIRDROP 模块三] 空投飞机推进 / 缓降落地捕捉 / 光柱粒子。
-        ServerTickEvents.END_SERVER_TICK.register(
-                com.paimeng.battleroyale.game.AirdropManager.INSTANCE::tick);
+        ServerTickEvents.START_WORLD_TICK.register(RoomManager::beginWorld);
+        ServerTickEvents.END_WORLD_TICK.register(RoomManager::endWorld);
+        ServerTickEvents.END_SERVER_TICK.register(RoomManager::tick);
+        net.fabricmc.fabric.api.entity.event.v1.ServerEntityWorldChangeEvents.AFTER_PLAYER_CHANGE_WORLD.register((player,from,to)->{
+            var previousRoom = RoomManager.at(from.dimension());
+            if (previousRoom == null && RoomManager.at(to.dimension()) == null) return;
+            if (previousRoom != null) RoomManager.with(previousRoom, () -> {
+                com.paimeng.battleroyale.game.mode.TeamDeathmatch.resetPlayerStreak(player);
+                return null;
+            });
+            net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking.send(player,RoomManager.CHANGE,net.fabricmc.fabric.api.networking.v1.PacketByteBufs.create());
+            if (RoomManager.at(to.dimension()) != null) {
+                RoomManager.run(player, () -> StatsManager.current().sendTo(player));
+                AssaultObjective.send(player);
+            }
+            if(RoomManager.at(to.dimension())==null) RoomManager.run(player,()->{
+                var team=TeamManager.INSTANCE.teamOf(player.getUUID());
+                if(team!=null) com.paimeng.battleroyale.network.TeamSync.syncTeam(team,player.server);
+            });
+        });
+        ServerTickEvents.END_SERVER_TICK.register(com.paimeng.battleroyale.item.SpeedBoostManager::tick);
+        ServerTickEvents.END_SERVER_TICK.register(event -> com.paimeng.battleroyale.item.MedicationManager.INSTANCE.tick(event));
 
         // 等待期无敌的拦截点在 mixin.LivingEntityMixin（它注入 LivingEntity.damage）：
         // 1.18.2 的 Fabric API 里只有 ServerPlayerEvents（ALLOW_DEATH 等），
         // 没有高版本的 ServerLivingEntityEvents.ALLOW_DAMAGE，所以伤害许可只能这样拦；
         // /kill 在 1.18.2 内部走的也是 LivingEntity.hurt(OUT_OF_WORLD, MAX_VALUE)，同样拦得住。
         ModItems.register();
+        AssaultObjective.register();
+        com.paimeng.battleroyale.game.mode.AssaultEliminationSound.register();
+        ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
+            if (AssaultObjective.at(handler.player.level()) != null) AssaultObjective.send(handler.player);
+        });
         ModEntities.register();
+        net.fabricmc.fabric.api.object.builder.v1.entity.FabricDefaultAttributeRegistry.register(ModEntities.BATTLE_ROYALE_BOT, com.paimeng.battleroyale.entity.BattleRoyaleBot.createAttributes());
         // 4) 毒圈状态推给客户端（客户端据此画蓝色能量墙，见 client.ZoneWallRenderer）。
-        ServerTickEvents.END_SERVER_TICK.register(ZoneSync::tick);
         // [BR-NET] 每 5 秒输出模组自定义包的发送量，便于定位上行带宽热点。
         ServerTickEvents.END_SERVER_TICK.register(com.paimeng.battleroyale.network.NetworkTrafficMonitor::tick);
 
@@ -173,9 +210,16 @@ public final class BattleRoyaleMod implements ModInitializer {
         //    离队引发的同步包由 TeamManager 当场发给剩下的队友）；
         //    顺带清掉这个玩家的标点冷却记录。
         ServerPlayConnectionEvents.DISCONNECT.register(
-                (handler, server) -> {
+                (handler, server) -> { try (var scope = RoomManager.enter(handler.player)) {
+                    com.paimeng.battleroyale.game.mode.TeamDeathmatch.resetPlayerStreak(handler.player);
+                    AssaultMode.onDeparture(handler.player, true);
+                    RoomManager.disconnect(handler.player);
+                    if (AssaultMode.selected() && GameManager.current().getPhase() == GamePhase.PREPARING) {
+                        RoomManager.forget(handler.player);
+                        GameManager.current().leave(handler.player.getGameProfile().getName());
+                    }
                     try {
-                        DownedManager.INSTANCE.handleDisconnect(handler.player, server);
+                        DownedManager.current().handleDisconnect(handler.player, server);
                     } catch (Throwable t) {
                         LOGGER.warn("玩家断线时清理击倒状态失败", t);
                     }
@@ -195,18 +239,18 @@ public final class BattleRoyaleMod implements ModInitializer {
                         LOGGER.warn("玩家断线时清理副本维度失败", t);
                     }
                     try {
-                        WarmupManager.INSTANCE.handleDisconnect(handler.player, server);
+                        if (AssaultMode.selected() || GameManager.current().getPhase()!=GamePhase.PREPARING) WarmupManager.current().handleDisconnect(handler.player, server);
                     } catch (Throwable t) {
                         LOGGER.warn("玩家断线时清理热身状态失败", t);
                     }
                     // [BR-FLIGHT] 断线：从航线无敌 / 缓降名单摘除，避免留幽灵标记。
                     try {
-                        FlightManager.INSTANCE.handleDisconnect(handler.player);
+                        FlightManager.current().handleDisconnect(handler.player);
                     } catch (Throwable t) {
                         LOGGER.warn("玩家断线时清理航线状态失败", t);
                     }
                     try {
-                        com.paimeng.battleroyale.match.MapQueue.INSTANCE.leave(handler.player.getUUID());
+                        com.paimeng.battleroyale.match.MapQueue.current().leave(handler.player.getUUID());
                     } catch (Throwable t) {
                         LOGGER.warn("玩家断线时清理地图等待队列失败", t);
                     }
@@ -222,19 +266,23 @@ public final class BattleRoyaleMod implements ModInitializer {
                     } catch (Throwable t) {
                         LOGGER.warn("玩家断线时清理移速加成失败", t);
                     }
-                });
+                } });
 
         // 玩家重生后清理旧的击倒/淘汰状态，避免下一次致命伤害被旧状态污染。
         ServerPlayerEvents.AFTER_RESPAWN.register(
-                (oldPlayer, newPlayer, alive) -> {
+                (oldPlayer, newPlayer, alive) -> { try (var scope = RoomManager.enter(oldPlayer)) {
                     try {
-                        DownedManager.INSTANCE.handleRespawn(newPlayer);
+                        DownedManager.current().handleRespawn(newPlayer);
                     } catch (Throwable t) {
                         LOGGER.warn("玩家重生时清理击倒状态失败", t);
                     }
                     try {
                         if (!alive) {
                             handleInMatchDeathRespawn(newPlayer);
+                            var room = RoomManager.current();
+                            if (room.dimension != null && room.phase() == GamePhase.RUNNING) {
+                                room.mode().onPlayerRespawn(room, newPlayer);
+                            }
                         }
                     } catch (Throwable t) {
                         LOGGER.warn("[BR-RESPAWN-SPEC] 玩家淘汰后恢复局内观战失败", t);
@@ -244,7 +292,7 @@ public final class BattleRoyaleMod implements ModInitializer {
                     } catch (Throwable t) {
                         LOGGER.warn("玩家重生时清理副本维度失败", t);
                     }
-                });
+                } });
 
         // 6) 标点系统 + 快捷消息：两条 C2S 通道（battleroyale:ping、
         //    battleroyale:quick_chat）的服务端接收者。快捷消息的预设列表由
@@ -253,18 +301,31 @@ public final class BattleRoyaleMod implements ModInitializer {
         //    team.PingService 按 PingType 写死后走 TeamMessageSender 发全队。
         GameModeStore.loadOrCreate();
         MapManager.INSTANCE.loadAll();
+        net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents.SERVER_STARTING.register(server -> {
+            com.paimeng.battleroyale.game.mode.BattleModeRegistry.loadProviders();
+            com.paimeng.battleroyale.game.mode.ModepackManager.load();
+        });
         // [BR-FLIGHT] 航线 / 跳伞双通道（C2S parachute 接收者 + S2C flight_route 发送）。
         FlightSync.registerServer();
         MapEditorSync.registerServer();
+        com.paimeng.battleroyale.network.TdmTerminalSync.register();
+        com.paimeng.battleroyale.game.mode.TaczTdmAmmoCompat.register();
         MapListSync.registerServer();
         // C2：小地图 Tile 切片的 C2S 接收通道（battleroyale:map_tile_request）。
         MapTileSync.registerServer();
         QuickChatStore.loadOrCreate();
         PingService.INSTANCE.registerServer();
+        // [MED-R241 模块二] 打药打断通道（C2S med_abort）+ 下线兜底清理。
+        com.paimeng.battleroyale.item.MedicationManager.INSTANCE.registerServer();
+        // [REVIVE-R246] 倒地救援接线：med_abort 打断包路由 + 任一方下线收条。
+        com.paimeng.battleroyale.game.ReviveManager.current().registerServer();
         TeamChat.registerServer();
         // [BR-CHAT] 普通聊天三频道拦截：WAITING=[大厅]全服；局内默认=[队伍]，
         // ".all "前缀=[全局]（本局所有玩家），无 MatchTeam 的旁观者兜底走全局。
         ChatRouter.registerServer();
+        // [BR-NET-连接] 联机排障日志：谁在什么时候、从哪个地址连进来 / 断开，以及对方有没有装本模组。
+        // "Connection timed out: getsockopt" 属于 TCP 层超时，靠这几行才能判断连接到底有没有到达房主。
+        com.paimeng.battleroyale.network.ConnectionDiagnostics.register();
 
         // 7) 本局统计：玩家死亡（被淘汰）时更新剩余人数与击杀数，
         //    变化当场广播给所有客户端；中途进服的玩家立刻补发一份当前统计。
@@ -272,78 +333,93 @@ public final class BattleRoyaleMod implements ModInitializer {
         //    1.18.2 的 Fabric API 里玩家死亡挂在 ServerPlayerEvents.ALLOW_DEATH，
         //    返回 true 表示不拦截原版死亡流程，我们只在旁边记账。
         ServerPlayerEvents.ALLOW_DEATH.register(
-                (player, source, amount) -> {
-                    return DownedManager.INSTANCE.handleDeath(player, source);
-                });
+                (player, source, amount) -> { try (var scope = RoomManager.enter(player)) {
+                    if (com.paimeng.battleroyale.game.mode.TeamDeathmatch.interceptDeath(player, source)) return false;
+                    if (AssaultMode.interceptDeath(player, source)) return false;
+                    return DownedManager.current().handleDeath(player, source);
+                } });
         // 击倒独立血量池的伤害拦截由 mixin 注入 LivingEntity.damage：
         // 击倒玩家不走原版血量，直接扣 downedHealth；非击倒玩家不受影响。
+        // [DOWNED-R246 模块三] 倒地玩家绝对禁止反杀：近战挥拳的起手就在这里拒掉；
+        // 弓箭 / 投掷 / 枪械等一切由倒地玩家结算出去的伤害，由 mixin.LivingEntityMixin
+        // 在 LivingEntity.hurt 入口统一判「伤害来源是倒地玩家 → 0 伤害」兜底。
+        AttackEntityCallback.EVENT.register((attacker, level, hand, target, hitResult) ->
+                attacker instanceof ServerPlayer sp && RoomManager.call(sp, () -> DownedManager.current().isDowned(sp.getUUID()))
+                        ? net.minecraft.world.InteractionResult.FAIL
+                        : net.minecraft.world.InteractionResult.PASS);
 
         ServerPlayConnectionEvents.JOIN.register(
-                (handler, sender, server) -> StatsManager.INSTANCE.sendTo(handler.player));
+                (handler, sender, server) -> RoomManager.run(handler.player, () -> StatsManager.current().sendTo(handler.player)));
 
         // [BR-GAMEMODE 1.3] 重连兜底：离线期间本局已结束的玩家（磁盘上模式可能停在旁观/生存），
         // 落点不在游戏维度且还有未消费的原模式记录 → 登录瞬间恢复。
         ServerPlayConnectionEvents.JOIN.register(
-                (handler, sender, server) -> {
+                (handler, sender, server) -> { try (var scope = RoomManager.enter(handler.player)) {
                     try {
                         GameModeManager.INSTANCE.restoreIfStale(handler.player);
                     } catch (Throwable t) {
                         LOGGER.warn("玩家重连时恢复游戏模式失败", t);
                     }
-                });
+                } });
 
         // [BR-ZONE] 模块六：登录瞬间按玩家所在维度补发一次毒圈状态
         // （在他维度就有快照、不在就只有 IDLE——保证主城永远拿干净状态）。
         ServerPlayConnectionEvents.JOIN.register(
-                (handler, sender, server) -> {
+                (handler, sender, server) -> { try (var scope = RoomManager.enter(handler.player)) {
                     try {
                         ZoneSync.sendOnJoin(handler.player);
                     } catch (Throwable t) {
                         LOGGER.warn("玩家登录补发毒圈状态失败", t);
                     }
-                });
+                    // [BR-REDZONE 模块三] 登录瞬间补发轰炸区状态（正在炸就立刻见红圈）。
+                    try {
+                        RedZoneSync.sendOnJoin(handler.player);
+                    } catch (Throwable t) {
+                        LOGGER.warn("玩家登录补发轰炸区状态失败", t);
+                    }
+                } });
 
         // [BR-FLIGHT] 登录兜底：清掉断线前可能残留的零重力标记；
         // 若中途重连回正在飞行的游戏维度（人还在高空），给一张应急缓降伞。
         ServerPlayConnectionEvents.JOIN.register(
-                (handler, sender, server) -> {
+                (handler, sender, server) -> { try (var scope = RoomManager.enter(handler.player)) {
                     try {
-                        FlightManager.INSTANCE.ensureCleanJoin(handler.player, server);
+                        FlightManager.current().ensureCleanJoin(handler.player, server);
                     } catch (Throwable t) {
                         LOGGER.warn("玩家登录时清理航线残留失败", t);
                     }
-                });
+                } });
 
         // [r149 MEDICAL] 登录兜底：移速加成是 permanent 修饰符（会进玩家存档），
         // 不在跟踪表里的残留（关服时还挂着的）当场摘除，杜绝重连带旧 buff。
         ServerPlayConnectionEvents.JOIN.register(
                 (handler, sender, server) -> {
-                    try {
+                    try (var scope = RoomManager.enter(handler.player)) { try {
                         com.paimeng.battleroyale.item.SpeedBoostManager
                                 .ensureCleanJoin(handler.player);
                     } catch (Throwable t) {
                         LOGGER.warn("玩家登录时清理移速加成残留失败", t);
                     }
-                });
+                } });
 
         // [BR-INVISO] 背包隔离登录兜底：局内掉线没重连的玩家，游戏结束后下次登录
         // （落在主世界大厅）时返还原背包；重连直接落回游戏维度（还在局内）的绝不二次发放。
         ServerPlayConnectionEvents.JOIN.register(
                 (handler, sender, server) -> {
-                    try {
+                    try (var scope = RoomManager.enter(handler.player)) { try {
                         com.paimeng.battleroyale.game.InventoryIsolation.INSTANCE
                                 .onLogin(handler.player, server);
                     } catch (Throwable t) {
                         LOGGER.warn("[BR-INVISO] 玩家登录返还原背包失败", t);
                     }
-                });
+                } });
 
         // 重连补发：等待队列里的玩家重新登录后，把他所在地图的物资点列表再推一次
         // （客户端断线时已清空缓存，HUD 侧只读本地缓存，不会再每帧找服务端要数据）。
         ServerPlayConnectionEvents.JOIN.register(
-                (handler, sender, server) -> {
+                (handler, sender, server) -> { try (var scope = RoomManager.enter(handler.player)) {
                     try {
-                        String mapId = com.paimeng.battleroyale.match.MapQueue.INSTANCE
+                        String mapId = com.paimeng.battleroyale.match.MapQueue.current()
                                 .waitingMapOf(handler.player.getUUID());
                         com.paimeng.battleroyale.map.GameMap map = mapId == null
                                 ? null : com.paimeng.battleroyale.map.MapManager.INSTANCE.getMap(mapId);
@@ -353,18 +429,18 @@ public final class BattleRoyaleMod implements ModInitializer {
                     } catch (Throwable t) {
                         LOGGER.warn("重连补发物资点失败", t);
                     }
-                });
+                } });
 
         // [BR-HUD-REJOIN] 断线重连回主世界：上一次下线时如果人还在吃鸡游戏维度里，
         // 原版存档会把人原样放回该维度；这里检测到就强制送回主世界大厅并清理残留状态。
         ServerPlayConnectionEvents.JOIN.register(
-                (handler, sender, server) -> {
+                (handler, sender, server) -> { try (var scope = RoomManager.enter(handler.player)) {
                     try {
                         handleGameWorldRejoin(handler.player, server);
                     } catch (Throwable t) {
                         LOGGER.warn("[BR-HUD-REJOIN] 处理游戏维度重连玩家失败", t);
                     }
-                });
+                } });
 
         LOGGER.info("[{}] 初始化完成：状态机 + 毒圈 + 队伍 + 标点 + 快捷消息通道已挂载，事件订阅者 {} 个",
                 MOD_ID, bus.listenerCount());
@@ -379,9 +455,9 @@ public final class BattleRoyaleMod implements ModInitializer {
         if (player == null) {
             return;
         }
-        GamePhase phase = GameManager.INSTANCE.getPhase();
+        GamePhase phase = GameManager.current().getPhase();
         boolean matchActive = phase.isActiveMatch() || phase == GamePhase.ENDED;
-        if (!MatchTeamManager.INSTANCE.isAssigned(player.getUUID())) {
+        if (!MatchTeamManager.current().isAssigned(player.getUUID())) {
             if (!matchActive) {
                 // 大厅里死亡重生的普通玩家：若上一局（本局重置后已解散名单）还有未消费的
                 // 原模式记录，这里当场恢复，防止旁观模式被"焊死"带进大厅。
@@ -392,7 +468,7 @@ public final class BattleRoyaleMod implements ModInitializer {
         if (!matchActive) {
             return;
         }
-        FlightManager.INSTANCE.handleRespawn(player);
+        FlightManager.current().handleRespawn(player);
         if (!GameWorldManager.isGameWorld(player.level().dimension())) {
             if (!GameWorldManager.restoreEliminatedSpectator(player)) {
                 // 游戏实例已经结束/卸载时，不能把玩家留在错误的旁观模式；恢复原模式。
@@ -405,7 +481,7 @@ public final class BattleRoyaleMod implements ModInitializer {
         GameModeManager.INSTANCE.forceSpectatorAfterRespawn(player);
         player.displayClientMessage(BrText.of("【大逃杀】你已被淘汰，正在游戏内观战；结算结束后返回大厅。"), false);
         LOGGER.info("[BR-RESPAWN-SPEC] 玩家 {} 已留在游戏维度旁观（phase={}）",
-                player.getName().getString(), GameManager.INSTANCE.getPhase().name());
+                player.getName().getString(), GameManager.current().getPhase().name());
     }
 
     /**
@@ -428,15 +504,15 @@ public final class BattleRoyaleMod implements ModInitializer {
         if (!GameWorldManager.isGameWorld(player.level().dimension())) {
             return;
         }
-        LOGGER.info("[BR-HUD-REJOIN] 玩家 {} 重连落在游戏维度 {}，下一 tick 强制送回大厅",
+        LOGGER.info("[BR-HUD-REJOIN] 玩家 {} 重连落在游戏维度 {}，核验房间归属",
                 player.getName().getString(), player.level().dimension().location());
-        server.execute(() -> {
+        server.execute(() -> { try (var scope = RoomManager.enter(player)) {
             try {
                 sendRejoinerToLobby(player, server);
             } catch (Throwable t) {
                 LOGGER.warn("[BR-HUD-REJOIN] 游戏维度重连玩家送回大厅失败", t);
             }
-        });
+                } });
     }
 
     /**
@@ -451,11 +527,11 @@ public final class BattleRoyaleMod implements ModInitializer {
      * 人留在游戏维度原位继续比赛，不传送、不结算淘汰。
      */
     private static void restoreRejoinerToMatch(ServerPlayer player, MinecraftServer server) {
-        com.paimeng.battleroyale.team.MatchTeam team = MatchTeamManager.INSTANCE.teamOf(player.getUUID());
+        com.paimeng.battleroyale.team.MatchTeam team = MatchTeamManager.current().teamOf(player.getUUID());
         if (team == null) {
             return;                            // 理论到不了（isAssigned 刚查到）；当旁观处理
         }
-        MatchTeamManager.INSTANCE.resyncStatusFor(player.getUUID(), server);
+        MatchTeamManager.current().resyncStatusFor(player.getUUID(), server);
         com.paimeng.battleroyale.map.GameMap map = MapManager.INSTANCE.getMap(team.getMapId());
         if (map != null) {
             com.paimeng.battleroyale.network.LootPointsSync.sendTo(player, map);
@@ -476,22 +552,24 @@ public final class BattleRoyaleMod implements ModInitializer {
         }
         UUID playerId = player.getUUID();
         String name = player.getGameProfile().getName();
-        GamePhase phase = GameManager.INSTANCE.getPhase();
+        GamePhase phase = GameManager.current().getPhase();
         boolean inMatch = phase == GamePhase.PREPARING
                 || phase == GamePhase.FLIGHT
                 || phase == GamePhase.RUNNING;
         // [BR-RECONNECT] 局内掉线重连恢复：分配过 MatchTeam 且没被淘汰的人回场继续打，
         // 只补发局内队伍快照（HUD 恢复 MatchTeam + 座号 + 队友状态），不做逃跑结算。
         // 淘汰判定用 MatchTeamManager 的本局名册（DownedManager 的瞬时标记会在淘汰收尾被清掉）。
-        if (inMatch && MatchTeamManager.INSTANCE.isAssigned(playerId)
-                && !MatchTeamManager.INSTANCE.wasEliminatedThisMatch(playerId)) {
+        if (inMatch && RoomManager.owns(player) && MatchTeamManager.current().isAssigned(playerId)
+                && !MatchTeamManager.current().wasEliminatedThisMatch(playerId)) {
             restoreRejoinerToMatch(player, server);
             // [BR-GAMEMODE 1.3] 掉线兜底：回场的人按当前阶段重置模式（航线/正式局→生存）。
-            GameModeManager.INSTANCE.onReconnect(player);
+            if (!AssaultMode.restoreSpectator(player) && !com.paimeng.battleroyale.game.mode.TeamDeathmatch.restorePendingRespawn(player)) {
+                GameModeManager.INSTANCE.onReconnect(player);
+            }
             return;
         }
-        if (inMatch && GameManager.INSTANCE.isJoined(name)) {
-            if (MatchTeamManager.INSTANCE.wasEliminatedThisMatch(playerId)) {
+        if (inMatch && GameManager.current().isJoined(name)) {
+            if (MatchTeamManager.current().wasEliminatedThisMatch(playerId)) {
                 // [BR-GAMEMODE 1.3] 对局进行中、本局已淘汰：留在游戏维度**保持旁观**，
                 // 不再送回大厅（旁观者免毒圈、免结算，安全）；比赛结束后随统一
                 // 安全重置一起回主世界并恢复原模式。旁观者掉线重连同走此分支——
@@ -505,17 +583,17 @@ public final class BattleRoyaleMod implements ModInitializer {
                 // 淘汰事件、HUD 清除包），杜绝"人回大厅、名字还挂在存活数里"的幽灵玩家。
                 // [r-LEAVE] voluntaryQuit=false：击杀播报仍跳过（下面按"逃跑"口径广播），
                 // 但窗口期内的最后玩家伤害照样归因——被追着打然后拔线的，Kill 记给追击者。
-                DownedManager.INSTANCE.eliminateForDesert(player, false);
+                DownedManager.current().eliminateForDesert(player, false);
                 BrText.broadcast(server, "【大逃杀】" + name + " 断线重连后已送回大厅，判定阵亡！");
             }
         }
-        GameManager.INSTANCE.leave(name);
+        GameManager.current().leave(name);
         // [BR-MATCHTEAM] 断线重连按阵亡结算的是"本局参赛资格"，大厅队伍不动：
         // 需求要求游戏结束回主城后原队伍原样恢复，大厅队从始至终没有被本局逻辑修改过。
-        com.paimeng.battleroyale.match.MapQueue.INSTANCE.leave(playerId);
+        com.paimeng.battleroyale.match.MapQueue.current().leave(playerId);
         // 热身名单 + 等待期无敌标记一起清；内部顺带做人数不足取消倒计时的检查。
-        WarmupManager.INSTANCE.leave(player);
-        DownedManager.INSTANCE.clearPlayer(player);
+        WarmupManager.current().leave(player);
+        DownedManager.current().clearPlayer(player);
         // 取消仍在排队的"维度就绪后自动传送"，防止刚回大厅又被拽回游戏维度。
         GameWorldManager.cancelPendingEnter(playerId);
         // leave() 内部：优先回进图前的主世界落点，没有记录则回主世界出生点，
@@ -529,7 +607,7 @@ public final class BattleRoyaleMod implements ModInitializer {
         // 人已在主世界：ensureCleanJoin 走"非游戏维度"分支，清掉航线中途重连时
         // 可能被挂上的应急缓降 / 零重力 / gliding 名单，防止状态跟着回大厅。
         try {
-            FlightManager.INSTANCE.ensureCleanJoin(player, server);
+            FlightManager.current().ensureCleanJoin(player, server);
         } catch (Throwable t) {
             LOGGER.warn("[BR-HUD-REJOIN] 回大厅后清理航线残留失败", t);
         }
@@ -542,39 +620,51 @@ public final class BattleRoyaleMod implements ModInitializer {
      * 分配完成后立刻把每位对局玩家送进自己等待地图的游戏维度，落地出生岛中心。
      */
     private static void onMatchmakingStateChanged(GameStateChangedEvent event) {
-        if (event.from() == GamePhase.WAITING && event.to() == GamePhase.PREPARING) {
-            if (!com.paimeng.battleroyale.team.MatchTeamManager.INSTANCE.allocate(event.server())) {
+        if (event.to() == GamePhase.RUNNING) com.paimeng.battleroyale.game.BotManager.current().startRunning(event.server());
+        if (event.to() == GamePhase.ENDED || event.to() == GamePhase.RESETTING) com.paimeng.battleroyale.game.BotManager.current().clear(event.server());
+        if (event.from() == GamePhase.WAITING && event.to() == GamePhase.PREPARING && !AssaultMode.selected()) {
+            if (!com.paimeng.battleroyale.team.MatchTeamManager.current().allocate(event.server())) {
                 // [BR-MATCHTEAM 第三步] 有地图重组后超出 maxTeams 上限：整局不开。
                 // 分配器已广播报错并记了开局闩（同批人不会反复自动重试）；
                 // 这里把状态机退回 WAITING，不传送、不清空等待队列。
-                GameManager.INSTANCE.abortToWaiting(event.server());
+                GameManager.current().abortToWaiting(event.server());
                 return;
             }
+            if (AssaultMode.directCombat()) {
+                String error = com.paimeng.battleroyale.game.mode.TeamDeathmatch.prepareSpawns(event.server());
+                if (error != null) {
+                    com.paimeng.battleroyale.game.mode.TeamDeathmatch.reportStartError(event.server(), error, false);
+                    GameManager.current().abortToWaiting(event.server());
+                    return;
+                }
+            }
+            StatsManager.current().start(event.server());
             // 必须在 MapQueue 被清空前传送：waitingMapOf 是 MatchTeam 分配和落地的依据。
             com.paimeng.battleroyale.map.GameWorldManager.teleportRosterToGameWorld(event.server());
             // [BR-MATCHTEAM] 开局即释放全部等待名额：等待玩家转为对局参赛者。
             // 不清的话回大厅后旧队列会立刻再次触达独立队伍数门槛，无限重开同一批人。
-            com.paimeng.battleroyale.match.MapQueue.INSTANCE.clearAll();
+            com.paimeng.battleroyale.match.MapQueue.current().clearAll();
         }
         // [BR-MATCHTEAM] 回到大厅（正常结算 / 强制取消）：销毁本局全部 MatchTeam，
         // 大厅队伍从未被改动，玩家视图立刻恢复成原样。
         if (event.to() == GamePhase.WAITING && event.from() != GamePhase.WAITING) {
-            com.paimeng.battleroyale.team.MatchTeamManager.INSTANCE.disband(event.server());
+            com.paimeng.battleroyale.game.BotManager.current().clear(event.server());
+            com.paimeng.battleroyale.team.MatchTeamManager.current().disband(event.server());
         }
     }
 
-    /** 统计生命周期：进入 RUNNING 初始化名单，离开 RUNNING 清空客户端 HUD。 */
+    /** 分队成功即锁定人数，航线结束时不可重算。 */
     private static void onStatsStateChanged(GameStateChangedEvent event) {
-        if (event.to() == GamePhase.RUNNING) {
-            StatsManager.INSTANCE.start(event.server());
-        } else if (event.from() == GamePhase.RUNNING) {
-            StatsManager.INSTANCE.clear(event.server());
+        if (event.to() == GamePhase.RUNNING || event.to() == GamePhase.FLIGHT) {
+            for (var player : RoomManager.players(event.server())) StatsManager.current().sendTo(player);
+        } else if (event.to() == GamePhase.WAITING || event.to() == GamePhase.RESETTING || event.to() == GamePhase.ENDED) {
+            StatsManager.current().clear(event.server());
         }
     }
 
     private static void onDownedStateChanged(GameStateChangedEvent event) {
         if (event.to() == GamePhase.RUNNING || event.from() == GamePhase.RUNNING) {
-            DownedManager.INSTANCE.reset(event.server());
+            DownedManager.current().reset(event.server());
         }
     }
 
@@ -582,22 +672,23 @@ public final class BattleRoyaleMod implements ModInitializer {
      * [BR-FLIGHT] 航线阶段生命周期消费者。
      *
      * <p>进入 FLIGHT：生成航线并把玩家拉上高空；
-     * 从 FLIGHT 被切走且目标不是 RUNNING（说明是 br stop 之类中途掐断）：全部复位。
+     * 从 FLIGHT 被切走且目标不是 RUNNING（说明是 manager stop 之类中途掐断）：全部复位。
      * 正常跑完（飞机到终点、全员落地）由 FlightManager 自己调
      * {@code GameManager.beginRunning}，事件回到这里时 to==RUNNING，不做清理。
      */
     private static void onFlightStateChanged(GameStateChangedEvent event) {
         if (event.to() == GamePhase.FLIGHT) {
-            FlightManager.INSTANCE.begin(event.server());
+            FlightManager.current().begin(event.server());
+            com.paimeng.battleroyale.game.BotManager.current().startFlight(event.server());
             // [BR-MATCHTEAM 模块四] 正式进入航线：给每名队员播报「您的队伍编号 + 座次表」。
-            MatchTeamManager.INSTANCE.announceFlightTeams(event.server());
+            MatchTeamManager.current().announceFlightTeams(event.server());
         } else if (event.from() == GamePhase.FLIGHT && event.to() != GamePhase.RUNNING) {
-            FlightManager.INSTANCE.endMatch(event.server());
+            FlightManager.current().endMatch(event.server());
         }
         // [BR-FLIGHT-VANISH] 状态切换为 RUNNING：兜底扫除游戏维度里残留的航线隐身效果
         // （正常下机/收尾路径已逐个精准移除，这里覆盖掉线、淘汰观战等脱离名单的人）。
         if (event.to() == GamePhase.RUNNING) {
-            FlightManager.INSTANCE.clearFlightInvisibility(event.server());
+            FlightManager.current().clearFlightInvisibility(event.server());
         }
     }
 
@@ -605,6 +696,9 @@ public final class BattleRoyaleMod implements ModInitializer {
     private static void onGameStateChanged(GameStateChangedEvent event) {
         LOGGER.info("游戏状态切换: {} -> {} (累计 tick={})",
                 event.from().name(), event.to().name(), event.globalTicks());
+        // [MED-R241 模块一] 阶段广播：客户端在 WAITING / ENDED / 新一局 PREPARING
+        // 时彻底清空标点缓存，修掉跨局残留在小地图 / 全屏地图上的上一局图标。
+        com.paimeng.battleroyale.network.MatchPhaseSync.broadcast(event.server(), event.to());
         if (event.to() == GamePhase.PREPARING) {
             BroadcastStore.load();
         }
@@ -615,23 +709,28 @@ public final class BattleRoyaleMod implements ModInitializer {
 
         // 准备阶段必须保持出生岛干净：只停止并清理上一局物资，不启动扫描或生成。
         if (event.to() == GamePhase.PREPARING) {
-            com.paimeng.battleroyale.game.LootSpawner.INSTANCE.prepareForNewMatch(event.server());
+            com.paimeng.battleroyale.game.LootSpawner.current().prepareForNewMatch(event.server());
         }
         // 严格从 FLIGHT 第一 tick 开始扫描并预铺全图物资；玩家上飞机后才允许出现箱子。
         if (event.to() == GamePhase.FLIGHT) {
-            com.paimeng.battleroyale.game.LootSpawner.INSTANCE.start(event.server());
+            com.paimeng.battleroyale.game.LootSpawner.current().start(event.server());
         }
+        if (AssaultMode.directCombat()) return;
         if (event.to() == GamePhase.RUNNING) {
-            ZoneManager.INSTANCE.start(event.server());
-            com.paimeng.battleroyale.game.AirdropManager.INSTANCE.start(event.server());
+            com.paimeng.battleroyale.game.FrozenMode.start(event.server());
+            ZoneManager.current().start(event.server());
+            com.paimeng.battleroyale.game.AirdropManager.current().start(event.server());
+            RedZoneManager.current().start(event.server());   // [BR-REDZONE 模块二]
         } else if (event.from() == GamePhase.RUNNING) {
-            ZoneManager.INSTANCE.stop(event.server());
-            com.paimeng.battleroyale.game.AirdropManager.INSTANCE.stop(event.server());
-            com.paimeng.battleroyale.game.LootSpawner.INSTANCE.stop(event.server());
+            com.paimeng.battleroyale.game.FrozenMode.stop(event.server());
+            ZoneManager.current().stop(event.server());
+            com.paimeng.battleroyale.game.AirdropManager.current().stop(event.server());
+            com.paimeng.battleroyale.game.LootSpawner.current().stop(event.server());
+            RedZoneManager.current().stop(event.server());    // [BR-REDZONE 模块二]
         }
         if ((event.from() == GamePhase.PREPARING || event.from() == GamePhase.FLIGHT)
                 && event.to() != GamePhase.FLIGHT && event.to() != GamePhase.RUNNING) {
-            com.paimeng.battleroyale.game.LootSpawner.INSTANCE.stop(event.server());
+            com.paimeng.battleroyale.game.LootSpawner.current().stop(event.server());
         }
     }
 

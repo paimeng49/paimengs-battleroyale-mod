@@ -1,8 +1,10 @@
 package com.paimeng.battleroyale.game;
+import com.paimeng.battleroyale.match.RoomManager;
 
 import com.paimeng.battleroyale.BattleRoyaleMod;
 import com.paimeng.battleroyale.map.GameMap;
 import com.paimeng.battleroyale.map.GameWorldManager;
+import com.paimeng.battleroyale.match.MapQueue;
 import com.paimeng.battleroyale.util.BrText;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
@@ -16,29 +18,40 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * [BR-MATCHTEAM] 准备（PREPARING）阶段：等待玩家驻守出生岛、无敌保护、
- * 300 秒倒计时与航线阶段切换。
+ * 热身倒计时与航线阶段切换。
  *
- * <p>开局门槛改造后本类不再按“总人数”自动起倒计时：WAITING 阶段每秒检测一次
- * {@code MatchTeamManager.thresholdReached}（任一等待地图的独立队伍数 ≥ 该图
- * maxTeams），达标即 {@code GameManager.requestStart} 进入 PREPARING；
- * MatchTeam 分配（主类订阅事件）完成后本类才接管倒计时。
- * 管理员 {@code manager start} 可无视门槛强制提前开局。
+ * <p>[BR-WARMUP-CFG] 倒计时时长不再是写死的 300 秒：WAITING 阶段每秒检测一次
+ * 「任一等待地图的等待区总人数 ≥ 该图 requiredPlayersToStart」，达标即
+ * {@code GameManager.requestStart} 进入 PREPARING，并按<b>这张达标地图</b>的
+ * {@code warmupSeconds} 起倒计时；没达标时定期向等待玩家提示
+ * 「当前等待人数 X/Y，还需 Z 人开启倒计时」。
+ * 倒计时开启后即使人数跌破门槛也<b>不打断</b>（保留原设计，直到结束）；
+ * 管理员 {@code manager start} 无视门槛强制开局，时长仍读地图的 warmupSeconds。
  */
 public final class WarmupManager {
-    public static final WarmupManager INSTANCE = new WarmupManager();
+    public static WarmupManager current() { return RoomManager.service(WarmupManager.class, WarmupManager::new); }
 
-    public static final int COUNTDOWN_SECONDS = 300;
-    private static final int COUNTDOWN_TICKS = COUNTDOWN_SECONDS * GameRules.TICKS_PER_SECOND;
+    /** [BR-WARMUP-CFG] 兜底默认值：地图没配 / 拿不到达标地图时仍按 300 秒。 */
+    public static final int COUNTDOWN_SECONDS = GameMap.DEFAULT_WARMUP_SECONDS;
     /** WAITING 阶段开局门槛的检测节流：每 20 tick（1 秒）跑一次，开销可忽略。 */
     private static final int THRESHOLD_CHECK_TICKS = GameRules.TICKS_PER_SECOND;
+    /** [BR-WARMUP-CFG] 门槛未达标时给等待玩家的聊天提示节流：每 30 秒一条，不刷屏
+     *（按 THRESHOLD_CHECK_TICKS 的每秒复检计数，计数单位是秒）。 */
+    private static final int PROGRESS_HINT_SECONDS = 30;
 
     private final Set<UUID> waitingPlayers = ConcurrentHashMap.newKeySet();
     private final Set<UUID> invinciblePlayers = ConcurrentHashMap.newKeySet();
     private boolean countdownStarted;
     private int countdownTicks;
+    /** [BR-WARMUP-CFG] 本次倒计时的总秒数（startCountdown 时定，读地图 warmupSeconds）。 */
+    private int countdownSeconds = COUNTDOWN_SECONDS;
+    /** [BR-WARMUP-CFG] 达标地图 / 强开锚点地图带来的热身秒数；0 = 没配，用兜底默认。 */
+    private int pendingWarmupSeconds;
     /** 本次倒计时是否由 manager start 强制开启：强制开启时玩家退出不打断倒计时。 */
     private boolean forcedStart;
     private int thresholdCheckTicks;
+    /** [BR-WARMUP-CFG] 人数进度提示的节流计数。 */
+    private int progressHintTicks;
 
     private WarmupManager() {
     }
@@ -66,10 +79,19 @@ public final class WarmupManager {
         // beginPreparation）；WAITING 阶段加入等待只负责检测开局门槛。
         if (countdownStarted) {
             // 倒计时开始后才加入的玩家也要立即看到同一条预告航线。
-            FlightManager.INSTANCE.sendPendingRoute(player);
+            FlightManager.current().sendPendingRoute(player);
         } else {
             tryAutoStart(player.getServer());
+            // [BR-WARMUP-CFG] 进等待区没触发开局：当场给本人报一条人数进度。
+            if (!countdownStarted && GameManager.current().getPhase() == GamePhase.WAITING) {
+                sendProgressHintTo(player);
+            }
         }
+    }
+
+    /** [BR-WARMUP-CFG] 当前准备/进行中的倒计时总时长（秒），指令回执与排查用。 */
+    public int countdownSeconds() {
+        return countdownSeconds;
     }
 
     public void leave(UUID playerId) {
@@ -87,7 +109,9 @@ public final class WarmupManager {
     }
 
     /**
-     * [BR-MATCHTEAM] 管理员强制开局：无视独立队伍数门槛，直接让状态机进入 PREPARING。
+     * [BR-MATCHTEAM] 管理员强制开局：无视开局人数门槛，直接让状态机进入 PREPARING。
+     * [BR-WARMUP-CFG] 倒计时时长仍读地图配置：取当前等待人数最多的那张图的
+     * warmupSeconds（WAITING→PREPARING 事件会清空等待队列，必须在 requestStart 前记好）。
      * 真正的 MatchTeam 分配 + 倒计时启动由主类订阅的 WAITING→PREPARING 事件负责，
      * 这里只推动状态机；{@code beginPreparation} 再兜一次底（幂等），
      * 保证即使事件链缺席也能起倒计时。
@@ -99,7 +123,10 @@ public final class WarmupManager {
         if (waitingPlayers.isEmpty()) {
             return false;
         }
-        if (!GameManager.INSTANCE.requestStart(server, true)) {
+        GameMap anchor = com.paimeng.battleroyale.team.MatchTeamManager.current()
+                .mostPopulatedWaitingMap();
+        pendingWarmupSeconds = anchor == null ? 0 : anchor.warmupSeconds;
+        if (!GameManager.current().requestStart(server, true)) {
             return false;
         }
         beginPreparation(server, true);
@@ -108,13 +135,13 @@ public final class WarmupManager {
 
     /**
      * [BR-MATCHTEAM] WAITING→PREPARING 且 MatchTeam 分配完成后由主类订阅者调用：
-     * 起 300 秒倒计时（forced = 是否管理员强制开局）。幂等：已在倒计时则原样返回。
+     * 起地图配置的准备倒计时（forced = 是否管理员强制开局）。幂等：已在倒计时则原样返回。
      *
      * <p>[BR-MATCHTEAM 第三步] 分配失败时主类订阅者已把状态机退回 WAITING：
      * 强制开局路径兜底再调到这里时发现已不在 PREPARING，直接不起倒计时。
      */
     public void beginPreparation(MinecraftServer server, boolean forced) {
-        if (GameManager.INSTANCE.getPhase() != GamePhase.PREPARING) {
+        if (GameManager.current().getPhase() != GamePhase.PREPARING) {
             return;
         }
         startCountdown(server, forced);
@@ -124,48 +151,72 @@ public final class WarmupManager {
         if (server == null || countdownStarted) {
             return;
         }
+        // [BR-WARMUP-CFG] 时长来自达标（或强开锚点）地图的 warmupSeconds；
+        // pending 没带上（事件链兜底路径）时退到等待人数最多地图的配置，最后才用默认值。
+        if (pendingWarmupSeconds <= 0) {
+            GameMap anchor = com.paimeng.battleroyale.team.MatchTeamManager.current()
+                    .mostPopulatedWaitingMap();
+            pendingWarmupSeconds = anchor == null ? 0 : anchor.warmupSeconds;
+        }
+        countdownSeconds = pendingWarmupSeconds > 0
+                ? Math.min(GameMap.MAX_WARMUP_SECONDS,
+                        Math.max(GameMap.MIN_WARMUP_SECONDS, pendingWarmupSeconds))
+                : COUNTDOWN_SECONDS;
+        pendingWarmupSeconds = 0;
         countdownStarted = true;
         forcedStart = forced;
-        countdownTicks = COUNTDOWN_TICKS;
-        BattleRoyaleMod.LOGGER.info("[BR-SPAWN] 准备倒计时开始：{} 秒，等待玩家 {} 人{}",
-                COUNTDOWN_SECONDS, waitingPlayers.size(), forced ? "（管理员强制）" : "（独立队伍数达标）");
+        countdownTicks = countdownSeconds * GameRules.TICKS_PER_SECOND;
+        BattleRoyaleMod.LOGGER.info("[BR-SPAWN] 准备倒计时开始：{} 秒（地图配置），等待玩家 {} 人{}",
+                countdownSeconds, waitingPlayers.size(), forced ? "（管理员强制）" : "（等待人数达标）");
         // 倒计时一开始就生成并同步航线；FLIGHT 阶段只复用这份结果。
-        FlightManager.INSTANCE.publishRoutes(server);
-        broadcastActionBar(server, COUNTDOWN_SECONDS);
+        if (!com.paimeng.battleroyale.game.mode.AssaultMode.directCombat()) FlightManager.current().publishRoutes(server);
+        broadcastActionBar(server, countdownSeconds);
     }
 
-    /** [BR-MATCHTEAM] 独立队伍数达标 → 自动进入 PREPARING（主类订阅事件做分配 + 传送）。 */
+    /** [BR-WARMUP-CFG] 等待人数达标 → 自动进入 PREPARING（主类订阅事件做分配 + 传送）。 */
     private void tryAutoStart(MinecraftServer server) {
-        if (server == null || GameManager.INSTANCE.getPhase() != GamePhase.WAITING) {
+        if (server == null || GameManager.current().getPhase() != GamePhase.WAITING) {
             return;
         }
-        if (com.paimeng.battleroyale.team.MatchTeamManager.INSTANCE.thresholdReached(server)) {
-            // requestStart 内部 transitionTo 会同步触发 WAITING→PREPARING 事件：
-            // 主类订阅者完成 MatchTeam 分配 + 开局传送；随后本方法起准备倒计时（幂等兜底）。
-            if (GameManager.INSTANCE.requestStart(server, false)) {
-                beginPreparation(server, false);
-            }
+        GameMap ready = com.paimeng.battleroyale.team.MatchTeamManager.current().startReadyMap(server);
+        if (ready == null) {
+            return;
+        }
+        // [BR-WARMUP-CFG] 先把这张达标地图的热身秒数记下来：requestStart 触发的事件链
+        // 会清空等待队列，倒计时启动前必须抢先把配置带出来。
+        pendingWarmupSeconds = ready.warmupSeconds;
+        // requestStart 内部 transitionTo 会同步触发 WAITING→PREPARING 事件：
+        // 主类订阅者完成 MatchTeam 分配 + 开局传送；随后本方法起准备倒计时（幂等兜底）。
+        if (GameManager.current().requestStart(server, false)) {
+            beginPreparation(server, false);
         }
     }
 
     /** 必须由 ServerTickEvents 驱动，不在指令线程里阻塞。 */
     public void tick(MinecraftServer server) {
-        GamePhase phase = GameManager.INSTANCE.getPhase();
+        GamePhase phase = GameManager.current().getPhase();
 
-        // WAITING：不起倒计时，只做独立队伍数门槛的每秒复检（组队增减会影响达标）。
+        // WAITING：不起倒计时，只做开局人数门槛的每秒复检。
         if (phase == GamePhase.WAITING) {
             if (++thresholdCheckTicks >= THRESHOLD_CHECK_TICKS) {
                 thresholdCheckTicks = 0;
                 tryAutoStart(server);
+                // [BR-WARMUP-CFG] 没达标没开局：每 30 秒给等待玩家报一次人数进度。
+                if (GameManager.current().getPhase() == GamePhase.WAITING && !countdownStarted
+                        && ++progressHintTicks >= PROGRESS_HINT_SECONDS) {
+                    progressHintTicks = 0;
+                    broadcastProgressHint(server);
+                }
             }
             return;
         }
         thresholdCheckTicks = 0;
+        progressHintTicks = 0;
 
         // 非 PREPARING 且倒计时还挂着（异常路径：中途被强制切走）：清航线并复位。
         if (phase != GamePhase.PREPARING) {
             if (countdownStarted) {
-                FlightManager.INSTANCE.clearPendingRoutes(server);
+                FlightManager.current().clearPendingRoutes(server);
                 reset();
             }
             return;
@@ -176,7 +227,7 @@ public final class WarmupManager {
             return;
         }
         if (waitingPlayers.isEmpty()) {
-            FlightManager.INSTANCE.clearPendingRoutes(server);
+            FlightManager.current().clearPendingRoutes(server);
             reset();
             return;
         }
@@ -191,9 +242,19 @@ public final class WarmupManager {
     }
 
     private void finish(MinecraftServer server) {
+        if (com.paimeng.battleroyale.game.mode.AssaultMode.selected()) {
+            if (GameManager.current().preparingToFlight(server) || GameManager.current().getPhase() != GamePhase.PREPARING) reset();
+            else countdownTicks = 5 * GameRules.TICKS_PER_SECOND;
+            return;
+        }
+        if (com.paimeng.battleroyale.game.mode.AssaultMode.directCombat()) {
+            reset();
+            GameManager.current().preparingToFlight(server);
+            return;
+        }
         Set<UUID> players = Set.copyOf(waitingPlayers);
         for (UUID playerId : players) {
-            ServerPlayer player = server.getPlayerList().getPlayer(playerId);
+            ServerPlayer player = RoomManager.player(server, playerId);
             invinciblePlayers.remove(playerId);
             if (player == null) {
                 continue;
@@ -207,9 +268,9 @@ public final class WarmupManager {
         waitingPlayers.clear();
         countdownStarted = false;
         forcedStart = false;
-        countdownTicks = COUNTDOWN_TICKS;
+        countdownTicks = countdownSeconds * GameRules.TICKS_PER_SECOND;
         // [BR-MATCHTEAM] 准备倒计时结束：PREPARING → FLIGHT（事件自动触发 FlightManager.begin 拉人上机）
-        GameManager.INSTANCE.preparingToFlight(server);
+        GameManager.current().preparingToFlight(server);
         BattleRoyaleMod.LOGGER.info("[BR-SPAWN] 准备倒计时结束：无敌已取消，玩家已拉回出生岛中心，状态切换为航线阶段");
     }
 
@@ -228,9 +289,9 @@ public final class WarmupManager {
     }
 
     private void broadcastActionBar(MinecraftServer server, int seconds) {
-        Component text = Component.literal("大逃杀将在 " + seconds + " 秒后开始");
+        Component text = Component.translatable("message.battleroyale.warmup.countdown", seconds);
         for (UUID playerId : waitingPlayers) {
-            ServerPlayer player = server.getPlayerList().getPlayer(playerId);
+            ServerPlayer player = RoomManager.player(server, playerId);
             if (player != null) {
                 player.displayClientMessage(text, true);
             }
@@ -260,7 +321,7 @@ public final class WarmupManager {
             return;
         }
         cancelCountdown(server);
-        GameManager.INSTANCE.abortToWaiting(server);
+        GameManager.current().abortToWaiting(server);
     }
 
     /**
@@ -274,15 +335,16 @@ public final class WarmupManager {
             return false;
         }
         for (UUID playerId : waitingPlayers) {
-            ServerPlayer player = server.getPlayerList().getPlayer(playerId);
+            ServerPlayer player = RoomManager.player(server, playerId);
             if (player != null) {
                 player.displayClientMessage(BrText.of("管理员强制跳过倒计时！"), false);
             }
         }
-        BattleRoyaleMod.LOGGER.info("[BR-SKIP-COUNTDOWN] 管理员强制跳过倒计时：剩余 {} tick，立即结束热身进入航线阶段",
-                countdownTicks);
+        boolean tdm = com.paimeng.battleroyale.game.mode.AssaultMode.directCombat();
+        BattleRoyaleMod.LOGGER.info("[BR-SKIP-COUNTDOWN] 管理员强制跳过倒计时：剩余 {} tick，立即结束热身{}",
+                countdownTicks, tdm ? "并检查团队出生点" : "进入航线阶段");
         finish(server);
-        return true;
+        return !tdm || GameManager.current().getPhase() == GamePhase.RUNNING;
     }
 
     /**
@@ -293,29 +355,85 @@ public final class WarmupManager {
         if (!countdownStarted) {
             return;
         }
-        FlightManager.INSTANCE.clearPendingRoutes(server);
+        FlightManager.current().clearPendingRoutes(server);
         countdownStarted = false;
-        countdownTicks = COUNTDOWN_TICKS;
+        countdownTicks = countdownSeconds * GameRules.TICKS_PER_SECOND;
         forcedStart = false;
         if (server == null) {
             return;
         }
         // 立刻清掉 actionbar 上残留的倒计时数字（不再刷新，2 秒后自然消失，主动清更干净）。
         for (UUID playerId : waitingPlayers) {
-            ServerPlayer player = server.getPlayerList().getPlayer(playerId);
+            ServerPlayer player = RoomManager.player(server, playerId);
             if (player != null) {
                 player.displayClientMessage(Component.literal(""), true);
                 player.displayClientMessage(BrText.of("等待名单已清空，倒计时取消，本局取消。"), false);
             }
         }
-        BattleRoyaleMod.LOGGER.info("[BR-COUNT] 等待名单清空，倒计时取消并复位到 {} 秒", COUNTDOWN_SECONDS);
+        BattleRoyaleMod.LOGGER.info("[BR-COUNT] 等待名单清空，倒计时取消并复位到 {} 秒", countdownSeconds);
     }
 
     public void reset() {
         waitingPlayers.clear();
         invinciblePlayers.clear();
         countdownStarted = false;
-        countdownTicks = COUNTDOWN_TICKS;
+        countdownTicks = countdownSeconds * GameRules.TICKS_PER_SECOND;
         forcedStart = false;
+        // [BR-WARMUP-CFG] 没消费掉的热身秒数标记一并作废，下局重新从地图配置取。
+        pendingWarmupSeconds = 0;
+        progressHintTicks = 0;
+    }
+
+    // ------------------------------------------------------------------
+    // [BR-WARMUP-CFG] 开局人数门槛未达标时的进度提示
+    // ------------------------------------------------------------------
+
+    /** 给单个玩家报当前等待进度（br join 当场用；取他排队的那张图，没排到就看最热闹的一张）。 */
+    private void sendProgressHintTo(ServerPlayer player) {
+        String mapId = MapQueue.current().waitingMapOf(player.getUUID());
+        GameMap map = mapId == null ? null : RoomManager.config(mapId);
+        if (map == null) {
+            map = com.paimeng.battleroyale.team.MatchTeamManager.current().mostPopulatedWaitingMap();
+        }
+        if (map == null) {
+            return;
+        }
+        player.displayClientMessage(BrText.of(progressHintText(map)), false);
+    }
+
+    /** 每 30 秒给所有「未达标地图」的等待玩家广播进度（同时往后台日志记一条）。 */
+    private void broadcastProgressHint(MinecraftServer server) {
+        if (server == null) {
+            return;
+        }
+        for (String mapId : MapQueue.current().waitingMapIds()) {
+            GameMap map = RoomManager.config(mapId);
+            if (map == null) {
+                continue;
+            }
+            int waiting = MapQueue.current().waitingCount(mapId);
+            int required = map.startPlayerMinimum();
+            if (waiting >= required) {
+                continue; // 已达标（或正要开局），不提示
+            }
+            String text = progressHintText(map);
+            BattleRoyaleMod.LOGGER.info("[BR-START] {}", text);
+            for (UUID playerId : MapQueue.current().snapshot(mapId)) {
+                ServerPlayer player = RoomManager.player(server, playerId);
+                if (player != null) {
+                    player.displayClientMessage(BrText.of(text), false);
+                }
+            }
+        }
+    }
+
+    /** 提示文案：「当前等待人数 X/Y，还需 Z 人开启倒计时」，带上地图显示名。 */
+    private static String progressHintText(GameMap map) {
+        int waiting = MapQueue.current().waitingCount(map.mapId);
+        int required = map.startPlayerMinimum();
+        int need = Math.max(0, required - waiting);
+        String name = map.displayName == null || map.displayName.isBlank() ? map.mapId : map.displayName;
+        return "【大逃杀·" + name + "】当前等待人数 " + waiting + "/" + required
+                + "，还需 " + need + " 人开启倒计时";
     }
 }

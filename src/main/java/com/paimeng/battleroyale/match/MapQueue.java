@@ -1,4 +1,5 @@
 package com.paimeng.battleroyale.match;
+import com.paimeng.battleroyale.match.RoomManager;
 
 import com.paimeng.battleroyale.map.GameMap;
 import com.paimeng.battleroyale.map.MapManager;
@@ -17,7 +18,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * 一个玩家同时只能等一张地图：换图会先从旧队列移除。
  */
 public final class MapQueue {
-    public static final MapQueue INSTANCE = new MapQueue();
+    public static MapQueue current() { return RoomManager.service(MapQueue.class, MapQueue::new); }
 
     private final Map<String, Set<UUID>> waiting = new ConcurrentHashMap<>();
     private final Map<UUID, String> playerToMap = new ConcurrentHashMap<>();
@@ -56,7 +57,7 @@ public final class MapQueue {
 
     /** 把玩家加入 mapId 的等待队列；失败返回错误文案，成功返回 null。 */
     public String join(UUID playerId, String mapId) {
-        GameMap map = MapManager.INSTANCE.getMap(mapId);
+        GameMap map = RoomManager.config(mapId);
         if (map == null) {
             return "地图不存在";
         }
@@ -98,7 +99,7 @@ public final class MapQueue {
         }
     }
 
-    /** br start 成功后统一清空：等待名额转为对局玩家。 */
+    /** manager start / 人数达标自动开局成功后统一清空：等待名额转为对局玩家。 */
     public void clearAll() {
         waiting.clear();
         playerToMap.clear();

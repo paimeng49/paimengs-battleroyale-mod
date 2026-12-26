@@ -1,4 +1,5 @@
 package com.paimeng.battleroyale.team;
+import com.paimeng.battleroyale.match.RoomManager;
 
 import com.paimeng.battleroyale.util.BrText;
 import net.minecraft.server.MinecraftServer;
@@ -67,11 +68,11 @@ public final class TeamMessageSender {
         }
         // [BR-MATCHTEAM] 队友列表走 MatchTeamManager：比赛进行中发给了本局同队的人，
         // 未开局 / 回大厅自动回退大厅队 —— 同一个调用点覆盖两种场景。
-        if (!MatchTeamManager.INSTANCE.hasTeamView(sender.getUUID())) {
+        if (!MatchTeamManager.current().hasTeamView(sender.getUUID())) {
             return 0;
         }
         java.util.List<java.util.UUID> memberIds =
-                MatchTeamManager.INSTANCE.memberIdsIncludingSelf(sender.getUUID());
+                MatchTeamManager.current().memberIdsIncludingSelf(sender.getUUID());
         if (memberIds.isEmpty()) {
             return 0;
         }
@@ -80,7 +81,7 @@ public final class TeamMessageSender {
             return 0;
         }
         int count = 0;
-        for (ServerPlayer member : server.getPlayerList().getPlayers()) {
+        for (ServerPlayer member : RoomManager.players(server)) {
             if (memberIds.contains(member.getUUID())) {
                 member.displayClientMessage(message, false);
                 if (playSound) {
@@ -125,7 +126,7 @@ public final class TeamMessageSender {
     public static MutableComponent buildTeamMessage(ServerPlayer sender, Component content) {
         String name = sender.getGameProfile().getName();
         java.util.UUID senderId = sender.getUUID();
-        MatchTeam matchTeam = MatchTeamManager.INSTANCE.teamOf(senderId);
+        MatchTeam matchTeam = MatchTeamManager.current().teamOf(senderId);
         if (matchTeam != null) {
             int seat = matchTeam.squadIndexOf(senderId);
             return BrText.mutable("[#" + matchTeam.getTeamNumber() + "队] ").withStyle(ChatFormatting.GRAY)

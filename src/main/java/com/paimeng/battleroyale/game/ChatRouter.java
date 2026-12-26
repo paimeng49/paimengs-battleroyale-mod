@@ -1,4 +1,5 @@
 package com.paimeng.battleroyale.game;
+import com.paimeng.battleroyale.match.RoomManager;
 
 import com.paimeng.battleroyale.BattleRoyaleMod;
 import com.paimeng.battleroyale.map.GameWorldManager;
@@ -50,7 +51,7 @@ public final class ChatRouter {
         ServerMessageEvents.ALLOW_CHAT_MESSAGE.register((message, player, params) -> {
             try {
                 // signedContent() = 聊天包里的原始文本（String）。
-                return route(player, message.signedContent());
+                return RoomManager.call(player, () -> route(player, message.signedContent()));
             } catch (RuntimeException e) {
                 BattleRoyaleMod.LOGGER.warn("[BR-CHAT] 聊天分发失败，放行原版广播: {}", e.toString());
                 return true;
@@ -71,7 +72,7 @@ public final class ChatRouter {
         if (server == null) {
             return true;
         }
-        GamePhase phase = GameManager.INSTANCE.getPhase();
+        GamePhase phase = GameManager.current().getPhase();
 
         // ---- 大厅阶段：全服聊天 ----
         if (phase == GamePhase.WAITING) {
@@ -80,7 +81,7 @@ public final class ChatRouter {
                 return false;                  // 空消息：静默吞掉，也不放行原版
             }
             Component message = prefixed("大厅", ChatFormatting.GRAY, player, text, ChatFormatting.WHITE);
-            for (ServerPlayer receiver : server.getPlayerList().getPlayers()) {
+            for (ServerPlayer receiver : RoomManager.players(server)) {
                 receiver.displayClientMessage(message, false);
             }
             return false;
@@ -97,12 +98,12 @@ public final class ChatRouter {
             return false;
         }
 
-        MatchTeam team = MatchTeamManager.INSTANCE.teamOf(player.getUUID());
+        MatchTeam team = MatchTeamManager.current().teamOf(player.getUUID());
         if (globalWanted || team == null) {
             // 全局频道：本局游戏内的所有玩家（参赛者 + 游戏维度里的旁观者 + 发送者）。
             Component message = prefixed("全局", ChatFormatting.GRAY, player, body, ChatFormatting.WHITE);
-            for (ServerPlayer receiver : server.getPlayerList().getPlayers()) {
-                if (receiver == player || MatchTeamManager.INSTANCE.isAssigned(receiver.getUUID())
+            for (ServerPlayer receiver : RoomManager.players(server)) {
+                if (receiver == player || MatchTeamManager.current().isAssigned(receiver.getUUID())
                         || GameWorldManager.isGameWorld(receiver.level().dimension())) {
                     receiver.displayClientMessage(message, false);
                 }
@@ -111,7 +112,7 @@ public final class ChatRouter {
         }
 
         // 队伍频道：只发给本队（含自己），名字带座号标志色。
-        int seat = MatchTeamManager.INSTANCE.squadIndexOf(player.getUUID());
+        int seat = MatchTeamManager.current().squadIndexOf(player.getUUID());
         ChatFormatting nameColor = TeamMessageSender.formattingOf(seat);
         Component message = prefixed("队伍", ChatFormatting.GRAY, player, body, nameColor);
         if (TeamMessageSender.sendToTeam(player, message, false) == 0) {

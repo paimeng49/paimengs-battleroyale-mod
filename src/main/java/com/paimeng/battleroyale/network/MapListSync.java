@@ -28,6 +28,10 @@ public final class MapListSync {
             final String mapId = id;
             server.execute(() -> {
                 if (!player.createCommandSourceStack().hasPermission(2) || mapId.isBlank()) return;
+                if (com.paimeng.battleroyale.match.RoomManager.count(mapId)>0) {
+                    player.sendSystemMessage(net.minecraft.network.chat.Component.literal("地图仍有房间，请等重置结束再删除。"));
+                    return;
+                }
                 MapManager.INSTANCE.deleteMap(mapId);
                 send(player);
             });
@@ -37,7 +41,9 @@ public final class MapListSync {
     public static void send(ServerPlayer player) {
         if (player == null || !ServerPlayNetworking.canSend(player, RESPONSE_CHANNEL)) return;
         var buf = PacketByteBufs.create();
-        MapListSyncPayload.write(buf, new ArrayList<>(MapManager.INSTANCE.listMaps()));
+        var maps = new ArrayList<>(MapManager.INSTANCE.listMaps());
+        for (var map : maps) map.runningRooms = com.paimeng.battleroyale.match.RoomManager.count(map.mapId);
+        MapListSyncPayload.write(buf, maps);
         ServerPlayNetworking.send(player, RESPONSE_CHANNEL, buf);
     }
 

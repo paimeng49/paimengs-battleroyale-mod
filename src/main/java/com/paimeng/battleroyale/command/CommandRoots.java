@@ -9,7 +9,9 @@ package com.paimeng.battleroyale.command;
  *
  * <p>分支分布（服务端一次注册同一棵指令树）：
  * <ul>
- *   <li>{@code /paimengmods br ...} —— 大逃杀与队伍指令，见 {@link BrCommand}。</li>
+ *   <li>{@code /paimengmods br ...} —— <b>正常玩家指令</b>（排队进图 / 退队 / 大厅组队）。</li>
+ *   <li>{@code /paimengmods manager ...} —— <b>管理员指令</b>（需 OP2）：地图编辑、
+ *       对局控制（start / stop）、游戏维度、工具发放与调试；具体见 {@link BrCommand}。</li>
  * </ul>
  *
  * <p>标点系统没有指令：V 键单击 / 双击直接触发（见 {@code client.PingClient}），
@@ -28,11 +30,17 @@ public final class CommandRoots {
     /** 根指令名（不带斜杠）：{@code /paimengmods}。 */
     public static final String ROOT = "paimengmods";
 
-    /** 大逃杀 + 队伍分支：{@code /paimengmods br}，服务端注册。 */
+    /** 玩家指令分支（无需 OP）：{@code /paimengmods br}，服务端注册。 */
     public static final String BR = "br";
+
+    /** 管理员指令分支（需 OP2）：{@code /paimengmods manager}，服务端注册。 */
+    public static final String MANAGER = "manager";
 
     /** 给玩家看的完整前缀：{@code /paimengmods br}，提示文案用。 */
     public static final String BR_PREFIX = "/" + ROOT + " " + BR;
+
+    /** 给管理员看的完整前缀：{@code /paimengmods manager}，提示文案用。 */
+    public static final String MANAGER_PREFIX = "/" + ROOT + " " + MANAGER;
 
     private CommandRoots() {
     }

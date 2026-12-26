@@ -1,4 +1,5 @@
 package com.paimeng.battleroyale.network;
+import com.paimeng.battleroyale.match.RoomManager;
 
 import com.paimeng.battleroyale.BattleRoyaleMod;
 import com.paimeng.battleroyale.team.MatchTeam;
@@ -59,7 +60,7 @@ public final class TeamSync {
         }
         // [BR-MATCHTEAM] 大厅快照永远压不掉局内快照：本局已分到 MatchTeam 的玩家，
         // 比赛期间只认 MatchTeamManager 发出去的 match 包（回主城后由 disband 补发大厅快照）。
-        if (!payload.match() && MatchTeamManager.INSTANCE.isAssigned(player.getUUID())) {
+        if (!payload.match() && MatchTeamManager.current().isAssigned(player.getUUID())) {
             return;
         }
         if (ServerPlayNetworking.canSend(player, CHANNEL_ID)) {
@@ -73,7 +74,7 @@ public final class TeamSync {
             return;
         }
         TeamSyncPayload payload = of(team);
-        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+        for (ServerPlayer player : RoomManager.players(server)) {
             if (team.contains(player.getUUID())) {
                 sendTo(player, payload);
             }
@@ -108,7 +109,7 @@ public final class TeamSync {
      * 淘汰取自本局淘汰名册——DownedManager 的瞬时标记会在淘汰收尾被清掉，名册才是权威）。
      */
     private static int statusOf(UUID playerId) {
-        return MatchTeamManager.INSTANCE.matchStatusOf(playerId);
+        return MatchTeamManager.current().matchStatusOf(playerId);
     }
 
     /** [BR-MATCHTEAM] 把一支 MatchTeam 的快照发给全部在线队员（开局分配 / 重建时调用）。 */
@@ -117,7 +118,7 @@ public final class TeamSync {
             return;
         }
         TeamSyncPayload payload = ofMatch(team);
-        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+        for (ServerPlayer player : RoomManager.players(server)) {
             if (team.contains(player.getUUID())) {
                 sendTo(player, payload);
             }

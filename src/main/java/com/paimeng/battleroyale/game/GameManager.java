@@ -1,4 +1,8 @@
 package com.paimeng.battleroyale.game;
+import com.paimeng.battleroyale.match.RoomManager;
+import com.paimeng.battleroyale.game.mode.TeamDeathmatch;
+import com.paimeng.battleroyale.game.mode.AssaultMode;
+import com.paimeng.battleroyale.team.MatchTeamManager;
 
 import com.paimeng.battleroyale.event.EventBus;
 import com.paimeng.battleroyale.event.GameStateChangedEvent;
@@ -22,7 +26,10 @@ import java.util.Set;
  */
 public final class GameManager {
 
-    public static final GameManager INSTANCE = new GameManager();
+    public static GameManager current() { return RoomManager.service(GameManager.class, GameManager::new); }
+    // 所有参赛地图的待投放名额，只在服务端主线程修改。
+    int pendingBotsToSpawn;
+    public int pendingBotsToSpawn() { return pendingBotsToSpawn; }
 
     /** 当前阶段。只在服务端线程读写。 */
     private GamePhase phase = GamePhase.WAITING;
@@ -36,7 +43,7 @@ public final class GameManager {
     /** 本局报名名单（玩家名，保持加入顺序）。 */
     private final Set<String> roster = new LinkedHashSet<>();
 
-    private GameManager() {
+    public GameManager() {
     }
 
     // ------------------------------------------------------------------
@@ -90,19 +97,38 @@ public final class GameManager {
     }
 
     /**
-     * [BR-MATCHTEAM 模块一] 开局判定：<b>不再看总人数</b>，看的是独立队伍数量——
-     * 任意等待地图的独立队伍数达到该地图配置的 maxTeams（{@code forced=true} 时为
-     * 管理员强制开局，无视门槛），才允许进入 PREPARING。
+     * [BR-WARMUP-CFG] 开局判定：看的是<b>等待区总玩家数</b>——
+     * 任意等待地图的等待人数达到该地图配置的 requiredPlayersToStart
+     * （{@code forced=true} 时为管理员强制开局，无视门槛），才允许进入 PREPARING。
+     * 倒计时时长由 WarmupManager 读取该地图的 warmupSeconds。
      */
     public boolean requestStart(MinecraftServer server, boolean forced) {
+        if (RoomManager.current().mode() == null || !RoomManager.current().mode().playable()) return false;
         if (phase != GamePhase.WAITING || roster.isEmpty()) {
             return false;
         }
-        if (!forced && !com.paimeng.battleroyale.team.MatchTeamManager.INSTANCE.thresholdReached(server)) {
+        if (!forced && com.paimeng.battleroyale.team.MatchTeamManager.current().startReadyMap(server) == null) {
             return false;
         }
+        if (TeamDeathmatch.selected()) {
+            var map = RoomManager.current().map;
+            String error = server.isPvpAllowed() ? TeamDeathmatch.validateMap(map)
+                    : "服务器未开启玩家对战，请在 server.properties 中设置 pvp=true 后重启。";
+            if (error == null) error = MatchTeamManager.current().teamDeathmatchStartError(server, map);
+            if (error != null) {
+                TeamDeathmatch.reportStartError(server, error, forced);
+                return false;
+            }
+        }
+        if (AssaultMode.selected()) {
+            String error = AssaultMode.startError(server);
+            if (error != null) {
+                AssaultMode.reportStartError(server, error, forced);
+                return false;
+            }
+        }
         transitionTo(GamePhase.PREPARING, server);
-        return true;
+        return !AssaultMode.directCombat() || phase == GamePhase.PREPARING;
     }
 
     /**
@@ -114,12 +140,43 @@ public final class GameManager {
         if (phase != GamePhase.PREPARING) {
             return false;
         }
+        if (AssaultMode.selected()) {
+            String error = MatchTeamManager.current().allocateAssault(server, RoomManager.current().map);
+            if (error != null) {
+                AssaultMode.reportStartError(server, error, false);
+                return false;
+            }
+            error = TeamDeathmatch.prepareSpawns(server);
+            if (error != null) {
+                AssaultMode.reportStartError(server, error, true);
+                requestStop(server);
+                return false;
+            }
+            AssaultMode.confirmSides(server);
+            StatsManager.current().start(server);
+            transitionTo(GamePhase.RUNNING, server);
+            AssaultMode.placeStartingPlayers(server);
+            return true;
+        }
+        if (TeamDeathmatch.selected()) {
+            String error = TeamDeathmatch.prepareSpawns(server);
+            if (error != null) {
+                TeamDeathmatch.reportStartError(server, error, true);
+                requestStop(server);
+                return false;
+            }
+            transitionTo(GamePhase.RUNNING, server);
+            TeamDeathmatch.placeStartingPlayers(server);
+            return true;
+        }
         transitionTo(GamePhase.FLIGHT, server);
         return true;
     }
 
     /** 热身倒计时结束：WAITING → FLIGHT（航线阶段）。 */
     public boolean startFlight(MinecraftServer server) {
+        if (RoomManager.current().mode() == null || !RoomManager.current().mode().playable()) return false;
+        if (AssaultMode.directCombat()) return preparingToFlight(server);
         if (phase != GamePhase.WAITING && phase != GamePhase.PREPARING) {
             return false;
         }
@@ -173,8 +230,12 @@ public final class GameManager {
         return true;
     }
 
-    /** /paimengmods br stop：强制结束本局（进入 ENDED，稍后开始地图重置）。 */
+    /** /paimengmods manager stop：强制结束本局（进入 ENDED，稍后开始地图重置）。 */
     public boolean requestStop(MinecraftServer server) {
+        if (phase == GamePhase.WAITING && RoomManager.current().dimension != null) {
+            transitionTo(GamePhase.RESETTING, server);
+            return true;
+        }
         if (!phase.isActiveMatch()) {
             return false;
         }
@@ -214,15 +275,27 @@ public final class GameManager {
                 // 名单清空 / 超时两个兜底条件保留。
                 // [BR-WINGUARD] 三个触发条件分别判断并写日志，杜绝静默 ENDED。
                 boolean everyoneLeft = roster.isEmpty();
-                boolean championCrown =
-                        com.paimeng.battleroyale.team.MatchTeamManager.INSTANCE.isMatchDecided();
+                var room = RoomManager.current();
+                room.mode().onServerTick(room);
+                if (phase != GamePhase.RUNNING) return;
+                if (TeamDeathmatch.selected()) {
+                    if (everyoneLeft) transitionTo(GamePhase.ENDED, server); // 无人时只回收，不判胜。
+                    else TeamDeathmatch.tickRespawns(server);
+                    return;
+                }
+                if (AssaultMode.selected()) {
+                    if (everyoneLeft) transitionTo(GamePhase.ENDED, server);
+                    else AssaultMode.tick(server);
+                    return;
+                }
+                boolean championCrown = room.mode().checkVictory(room);
                 boolean timedOut = phaseTicks >= GameRules.MATCH_MAX_TICKS;
                 if (everyoneLeft || championCrown || timedOut) {
                     com.paimeng.battleroyale.BattleRoyaleMod.LOGGER.info(
                             "[BR-GAME] RUNNING -> ENDED 触发: 名单清空={}, 分出冠军(存活队伍={}, 开局队伍={}), 超时(第{}tick)",
                             everyoneLeft,
-                            com.paimeng.battleroyale.team.MatchTeamManager.INSTANCE.aliveTeamCount(),
-                            com.paimeng.battleroyale.team.MatchTeamManager.INSTANCE.startedTeamCount(),
+                            com.paimeng.battleroyale.team.MatchTeamManager.current().aliveTeamCount(),
+                            com.paimeng.battleroyale.team.MatchTeamManager.current().startedTeamCount(),
                             phaseTicks);
                     transitionTo(GamePhase.ENDED, server);
                 }
@@ -236,7 +309,7 @@ public final class GameManager {
                 // 地图删除与模板重载由 MatchResetManager 的异步流程驱动。
             }
             default -> {
-                // WAITING：自动开局由 WarmupManager 检测独立队伍数后调 requestStart
+                // WAITING：自动开局由 WarmupManager 检测等待区人数达标后调 requestStart
             }
         }
     }
@@ -253,5 +326,9 @@ public final class GameManager {
         this.phase = to;
         this.phaseTicks = 0;
         EventBus.INSTANCE.publish(new GameStateChangedEvent(from, to, totalTicks, server));
+        if (to == GamePhase.RUNNING && phase == to) {
+            var room = RoomManager.current();
+            room.mode().onMatchStart(room);
+        }
     }
 }

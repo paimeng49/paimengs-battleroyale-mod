@@ -57,7 +57,7 @@ public final class ClientLootPointsState {
         }
         ResourceLocation value = worldKey.location();
         if (GameWorldManager.DIMENSION_NAMESPACE.equals(value.getNamespace())) {
-            return MapManager.safeId(id).toLowerCase().equals(value.getPath());
+            return MapManager.safeId(id).toLowerCase().equals(GameWorldManager.mapPath(value.getPath()));
         }
         return true;
     }

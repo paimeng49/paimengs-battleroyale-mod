@@ -2,6 +2,7 @@ package com.paimeng.battleroyale.network;
 
 import com.paimeng.battleroyale.BattleRoyaleMod;
 import com.paimeng.battleroyale.command.BrCommand;
+import com.paimeng.battleroyale.game.mode.BattleModeRegistry;
 import com.paimeng.battleroyale.map.*;
 import net.fabricmc.fabric.api.networking.v1.PacketByteBufs;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
@@ -25,6 +26,63 @@ public final class MapEditorSync {
     public static final ResourceLocation DELETE_LOOT = id("map_editor_delete_loot");
     public static final ResourceLocation CLEAR_SELECTION = id("map_editor_clear_selection");
     public static final ResourceLocation STATE_REQUEST = id("map_editor_state_request");
+    public static final ResourceLocation MODES_CHANNEL = id("map_editor_modes");
+    public record ModeOption(String id, String name, boolean playable, String handlerId,
+                             List<String> parameters) {
+        public ModeOption(String id, String name, boolean playable) { this(id, name, playable, id, List.of()); }
+        public ModeOption(String id, String name, boolean playable, String handlerId) {
+            this(id, name, playable, handlerId, List.of());
+        }
+    }
+
+    public static List<ModeOption> readModes(net.minecraft.network.FriendlyByteBuf buf) {
+        int count = buf.readVarInt();
+        if (count < 0 || count > BattleModeRegistry.MAX_MODES) throw new IllegalArgumentException("无效的玩法列表长度");
+        List<ModeOption> modes = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            modes.add(new ModeOption(buf.readUtf(BattleModeRegistry.MAX_ID_LENGTH),
+                    buf.readUtf(BattleModeRegistry.MAX_NAME_LENGTH), buf.readBoolean(), buf.readUtf(BattleModeRegistry.MAX_ID_LENGTH)));
+        }
+        if (buf.isReadable()) for (int i = 0; i < count; i++) {
+            int size = buf.readVarInt();
+            if (size < 0 || size > 64) throw new IllegalArgumentException("无效的玩法参数数量");
+            List<String> lines = new ArrayList<>(size);
+            for (int j = 0; j < size; j++) lines.add(buf.readUtf(512));
+            var option = modes.get(i);
+            modes.set(i, new ModeOption(option.id(), option.name(), option.playable(), option.handlerId(), List.copyOf(lines)));
+        }
+        return List.copyOf(modes);
+    }
+
+    private static void sendModes(ServerPlayer player) {
+        if (!ServerPlayNetworking.canSend(player, MODES_CHANNEL)) return;
+        var buf = PacketByteBufs.create();
+        var modes = new java.util.LinkedHashMap<String, ModeOption>();
+        for (var mode : BattleModeRegistry.registeredModes()) {
+            modes.put(mode.modeId(), new ModeOption(mode.modeId(), mode.displayName(), mode.playable()));
+        }
+        for (var pack : com.paimeng.battleroyale.game.mode.ModepackManager.all()) {
+            var parameters = pack.defaults().entrySet().stream().sorted(java.util.Map.Entry.comparingByKey()).limit(64)
+                    .map(entry -> {
+                        String value = entry.getValue().toString();
+                        if (value.length() > 96) value = value.substring(0, 95) + "…";
+                        return entry.getKey() + "：" + value + (pack.allowed().contains(entry.getKey()) ? "（可由地图配置覆盖）" : "");
+                    }).toList();
+            modes.put(pack.id(), new ModeOption(pack.id(), pack.name(), pack.handler().playable(), pack.handler().modeId(), parameters));
+        }
+        buf.writeVarInt(modes.size());
+        for (var mode : modes.values()) {
+            buf.writeUtf(mode.id(), BattleModeRegistry.MAX_ID_LENGTH);
+            buf.writeUtf(mode.name(), BattleModeRegistry.MAX_NAME_LENGTH);
+            buf.writeBoolean(mode.playable());
+            buf.writeUtf(mode.handlerId(), BattleModeRegistry.MAX_ID_LENGTH);
+        }
+        for (var mode : modes.values()) {
+            buf.writeVarInt(mode.parameters().size());
+            for (String line : mode.parameters()) buf.writeUtf(line, 512);
+        }
+        ServerPlayNetworking.send(player, MODES_CHANNEL, buf);
+    }
     /** 详情面板「点击关联存档」：客户端只发存档名，绝对路径由服务端解析。 */
     public static final ResourceLocation LINK_ARCHIVE_CHANNEL = id("map_editor_link_archive");
     /**
@@ -137,7 +195,11 @@ public final class MapEditorSync {
                         // 物资池配置（lootPool、airdropLootPool、maxLootBoxes、maxAirdrops、airdropStages）/
                         // 物资点名称字号」合并进服务端真实对象；
                         // 选区、出生点等一律取真实对象的原值，绝不用客户端那份可能不完整的副本覆盖。
-                        saveDetailConfiguration(player, map, lootListComplete);
+                        saveDetailConfiguration(player, map, lootListComplete, decoded.hasMode);
+                        return;
+                    }
+                    if (existing == null && BattleModeRegistry.find(map.effectiveModeId()) == null) {
+                        player.displayClientMessage(com.paimeng.battleroyale.util.BrText.of("玩法未注册，未保存新地图。"), false);
                         return;
                     }
                     SelectionData s = MapEditSession.selectionOf(player.getUUID());
@@ -177,8 +239,15 @@ public final class MapEditorSync {
                         // maxTeams / maxTeamSize 在草稿通道不是编辑对象（它们在「地图详情面板」
                         // 通道单独合并），这里一律以服务端原值为准——防止空壳草稿用默认 25×4
                         // 悄悄改掉管理员配好的容量。
+                        map.copyMode(existing);
+                        map.copyWeather(existing);
+                        map.maxRooms = existing.maxRooms;
                         map.maxTeams = existing.maxTeams;
                         map.maxTeamSize = existing.maxTeamSize;
+                        // [BR-WARMUP-CFG] 热身配置同样只在「地图详情面板」通道编辑，
+                        // 草稿通道一律以服务端原值为准——防止空壳草稿把配好的 300 秒打回默认。
+                        map.warmupSeconds = existing.warmupSeconds;
+                        map.requiredPlayersToStart = existing.requiredPlayersToStart;
                         map.maxRooms = map.maxRooms <= 0 ? existing.maxRooms : map.maxRooms;
                         map.teamLimit = map.teamLimit <= 0 ? existing.teamLimit : map.teamLimit;
                         // [BR-LOOT-SAVE-FIX] 物资刷新配置在「草稿（编辑副本）」面板里根本没有输入框，
@@ -192,6 +261,10 @@ public final class MapEditorSync {
                         map.airdropStages = existing.airdropStages == null
                                 ? new ArrayList<>() : new ArrayList<>(existing.airdropStages);
                     }
+                    if (editingSame || existing == null) map.copyTeamSpawns(draft);
+                    else if (existing != null) map.copyTeamSpawns(existing);
+                    map.copyShopPoints(editingSame || existing == null ? draft : existing);
+                    map.assaultObjective = (editingSame || existing == null ? draft : existing).assaultObjective;
                     if (map.sourceArchivePath == null || map.sourceArchivePath.isBlank()) {
                         BattleRoyaleMod.LOGGER.warn("保存地图 {} 时 sourceArchivePath 仍为空：游戏维度将无法复制区块。"
                                 + "请先在地图编辑器里进入该地图的源存档再保存。mapId={}", map.mapId, map.mapId);
@@ -255,6 +328,7 @@ public final class MapEditorSync {
                 // 与 /paimengmods manager gui 同一套解析：玩家站在游戏维度里时，
                 // GUI 要显示的是 MapManager 里的真实地图（含刚加的物资点），不是空草稿。
                 sendOpen(player, BrCommand.resolveEditorMap(player));
+                sendModes(player);
             }
         }));
     }
@@ -332,7 +406,7 @@ public final class MapEditorSync {
      * 真实内存对象上，客户端送来的那份只当「改动意图」，不作为覆盖蓝本。
      * 这样即使客户端那份是空壳（旧版本 / 列表包缺字段），也绝不会把 JSON 里的物资点清零。
      */
-    private static void saveDetailConfiguration(ServerPlayer player, GameMap incoming, boolean lootListComplete) {
+    private static void saveDetailConfiguration(ServerPlayer player, GameMap incoming, boolean lootListComplete, boolean hasMode) {
         GameMap real = MapManager.INSTANCE.getMap(incoming.mapId);
         if (real == null) {
             player.displayClientMessage(com.paimeng.battleroyale.util.BrText.of(
@@ -361,10 +435,50 @@ public final class MapEditorSync {
             }
         }
         // [BR-FLIGHT-SPEED] 飞机速度：解码时已 normalizeFlightSpeed 治理过（0.5~20 内），直接合并。
+        real.maxRooms = Math.min(8, Math.max(1, incoming.maxRooms));
+        real.warmupSeconds = incoming.warmupSeconds;
+        if (hasMode && (BattleModeRegistry.find(incoming.effectiveModeId()) != null
+                || real.effectiveModeId().equals(incoming.effectiveModeId()))) {
+            // 参数覆盖由地图 JSON 管理；详情界面不发送这些字段。
+            if (real.effectiveModeId().equals(incoming.effectiveModeId())) incoming.modeParams = real.modeParams;
+            incoming.assaultObjective = real.assaultObjective; // 只允许据点工具修改坐标。
+            incoming.botCanBreakBlocks = real.botCanBreakBlocks;
+            incoming.botCanPlaceBlocks = real.botCanPlaceBlocks;
+            incoming.assaultPlaySelfDeathSound = real.assaultPlaySelfDeathSound;
+            incoming.assaultPlayDisconnectDeathSound = real.assaultPlayDisconnectDeathSound;
+            incoming.assaultEliminationFallbackSound = real.assaultEliminationFallbackSound;
+            real.copyMode(incoming);
+        } else if (hasMode) {
+            player.displayClientMessage(com.paimeng.battleroyale.util.BrText.of("所选玩法未注册，已保留原玩法。"), false);
+        } else if (real.isFrozenMode() || BattleModeRegistry.CLASSIC.equals(real.effectiveModeId())) {
+            real.modeId = incoming.effectiveModeId();
+            real.enableFrozenMode = real.isFrozenMode();
+        }
+        if (real.isAssault()) {
+            MapManager.INSTANCE.saveMap(real);
+            MapEditSession.DRAFTS.put(player.getUUID(), real.copy());
+            player.sendSystemMessage(net.minecraft.network.chat.Component.literal("攻防模式配置已保存；已保留原玩法的物资和航线等设置。"));
+            return;
+        }
+        if (real.isTeamDeathmatch()) {
+            real.normalizeMatchLimits();
+            MapManager.INSTANCE.saveMap(real);
+            MapEditSession.DRAFTS.put(player.getUUID(), real.copy());
+            player.sendSystemMessage(net.minecraft.network.chat.Component.literal("团队竞技配置已保存：红蓝每队最多 "
+                    + real.getTdmTeamSize() + " 人，最多填充 " + real.getTdmBotFill() + " 名人机，"
+                    + real.startPlayerMinimum() + " 名真人可开始准备。"));
+            return;
+        }
         real.flightSpeed = incoming.flightSpeed;
-        // [BR-MATCHTEAM] maxTeams / maxTeamSize：解码时已 normalizeMatchLimits 治理过（2~25 / 1~4），直接合并。
         real.maxTeams = incoming.maxTeams;
         real.maxTeamSize = incoming.maxTeamSize;
+        real.requiredPlayersToStart = incoming.requiredPlayersToStart;
+        real.maxBotFill = incoming.maxBotFill;
+        real.copyWeather(incoming);
+        real.botWaveIntervalSeconds = incoming.botWaveIntervalSeconds;
+        real.redZoneRadius = incoming.redZoneRadius;
+        real.redZoneIntervalSeconds = incoming.redZoneIntervalSeconds;
+        real.normalizeMatchLimits();
         // [r148 TTK 模型] 地图级圈外淘汰秒数：解码时已 normalizeZoneTtk 治理过（1~3600 秒）。
         real.zoneTtkSeconds = incoming.zoneTtkSeconds;
         // [BR-LOOT 模块一] 物资池配置：解码时已过 normalizeLootConfiguration 治理闸，直接合并。
@@ -412,6 +526,14 @@ public final class MapEditorSync {
                         + "地图物资池解析出 " + (real.lootPool.isEmpty() ? "0（空配置，本局用内置默认池）" : lootGroups)
                         + " 组，空投池解析出 " + (real.airdropLootPool.isEmpty() ? "0（空配置，用内置默认池）" : airdropGroups)
                         + " 组"), false);
+        // [BR-WARMUP-CFG] 热身配置回执：凑满几人自动开局、倒计时跑多少秒，一目了然。
+        player.displayClientMessage(com.paimeng.battleroyale.util.BrText.of(
+                "热身配置已写入 JSON：等待区凑满 " + real.requiredPlayersToStart + " 人自动开局（总人数上限 "
+                        + real.getMaxPlayers() + "），开局热身倒计时 " + real.warmupSeconds + " 秒"), false);
+        // [BR-REDZONE 模块一] 轰炸区配置回执。
+        player.displayClientMessage(com.paimeng.battleroyale.util.BrText.of(
+                "轰炸区配置已写入 JSON：每 " + real.redZoneIntervalSeconds + " 秒轰炸一次，"
+                        + "半径 " + real.redZoneRadius + " 米，每次持续 30 秒"), false);
         BattleRoyaleMod.LOGGER.info("详情面板保存地图 {}：显示名={}，源存档={}，飞机速度={} 格/tick，物资点 {} 个（本次改动 {} 个），"
                         + "选区保持 X {}~{}，Z {}~{}",
                 real.mapId, real.displayName, real.sourceArchivePath, real.flightSpeed, total, changed,

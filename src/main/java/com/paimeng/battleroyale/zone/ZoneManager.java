@@ -1,4 +1,5 @@
 package com.paimeng.battleroyale.zone;
+import com.paimeng.battleroyale.match.RoomManager;
 
 import com.paimeng.battleroyale.BattleRoyaleMod;
 import com.paimeng.battleroyale.event.EventBus;
@@ -32,7 +33,7 @@ import java.util.UUID;
 /**
  * 毒圈核心管理器（r109 重构：一个游戏维度一份毒圈运行时）。
  *
- * <p><b>为什么是“每维度一份”（模块六）</b>：一局 br start 可能同时开进多张地图
+ * <p><b>为什么是“每维度一份”（模块六）</b>：一局比赛可能同时开进多张地图
  * （Matchmaker 把不同等待队列的人传进各自的 {@code battleroyale_game:<mapId>} 维度）。
  * 毒圈必须严格属于它所在的那个维度：
  * <ul>
@@ -72,7 +73,7 @@ import java.util.UUID;
  */
 public final class ZoneManager {
 
-    public static final ZoneManager INSTANCE = new ZoneManager();
+    public static ZoneManager current() { return RoomManager.service(ZoneManager.class, ZoneManager::new); }
 
     /**
      * [r148] 秒数文案：整数不带 .0，小数原样（250 / 12.5 / 8 都要一眼看得懂）。
@@ -107,7 +108,7 @@ public final class ZoneManager {
         if (server == null) {
             return;
         }
-        for (ServerLevel world : server.getAllLevels()) {
+        for (ServerLevel world : RoomManager.levels(server)) {
             ResourceKey<Level> key = world.dimension();
             if (!GameWorldManager.isGameWorld(key)) {
                 continue;
@@ -127,7 +128,7 @@ public final class ZoneManager {
         }
     }
 
-    /** 收尾（/paimengmods br stop、超时回大厅都会走到）：全部运行时进 IDLE 并清表。 */
+    /** 收尾（/paimengmods manager stop、超时回大厅都会走到）：全部运行时进 IDLE 并清表。 */
     public void stop(MinecraftServer server) {
         if (runtimes.isEmpty()) {
             return;
@@ -149,7 +150,7 @@ public final class ZoneManager {
     /** 维度里是否有本局名单上的玩家（管理员在游戏维度配物资不该被毒）。 */
     private static boolean hasMatchPlayer(ServerLevel world) {
         for (ServerPlayer player : world.getPlayers(p -> true)) {
-            if (GameManager.INSTANCE.isJoined(player.getGameProfile().getName())) {
+            if (GameManager.current().isJoined(player.getGameProfile().getName())) {
                 return true;
             }
         }
@@ -568,14 +569,14 @@ public final class ZoneManager {
                 return;
             }
             final Set<UUID> inScope = new HashSet<>();
-            for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+            for (ServerPlayer player : RoomManager.players(server)) {
                 // ---- 模块六硬规则：维度不同的玩家（主城 / 下界 / 别的地图）直接跳过 ----
                 if (player.level().dimension() != dimension) {
                     continue;
                 }
                 UUID id = player.getUUID();
                 // 本局名单外的（管理员进维度配物资等）不吃毒圈伤害，也不进池。
-                if (!GameManager.INSTANCE.isJoined(player.getGameProfile().getName())) {
+                if (!GameManager.current().isJoined(player.getGameProfile().getName())) {
                     continue;
                 }
                 inScope.add(id);
@@ -587,11 +588,31 @@ public final class ZoneManager {
                     accumulatedZoneDamage.remove(id);   // 需求：进安全区直接清零
                     continue;
                 }
-                // [r148 反向推导] 每人每秒应加的伤害：实际上限血量 / 本阶段淘汰秒数。
+                settleDamage(player, ttk);
+            }
+            var world = server.getLevel(dimension);
+            if (world != null) {
+                // 先取快照，避免淘汰事件生成骨灰盒等操作影响遍历。
+                var outside = new java.util.ArrayList<com.paimeng.battleroyale.entity.BattleRoyaleBot>();
+                for (var entity : world.getAllEntities()) {
+                    if (entity instanceof com.paimeng.battleroyale.entity.BattleRoyaleBot bot
+                            && bot.isAlive() && isOutside(bot.getX(), bot.getZ())) outside.add(bot);
+                }
+                for (var bot : outside) {
+                    settleDamage(bot, ttk);
+                    if (bot.isAlive()) inScope.add(bot.getUUID());
+                }
+            }
+            accumulatedZoneDamage.keySet().retainAll(inScope);
+        }
+
+        private void settleDamage(net.minecraft.world.entity.LivingEntity player, double ttk) {
+                UUID id = player.getUUID();
+                // 每秒应加的伤害：实际上限血量 / 本阶段淘汰秒数。
                 float step = (float) (player.getMaxHealth() / ttk);
                 if (!(step > 0.0f)) {
                     accumulatedZoneDamage.remove(id);
-                    continue;
+                    return;
                 }
                 // 小数池封顶：本步伤害的两倍与 4 点取大，横跳 / 长期免伤都炸不出爆伤。
                 float poolCap = Math.max(ACCUMULATOR_FLOOR_CAP, step * 2.0f);
@@ -602,7 +623,7 @@ public final class ZoneManager {
                 int damageToDeal = (int) pool;
                 if (damageToDeal <= 0) {
                     accumulatedZoneDamage.put(id, pool);   // 还没攒满 1 点：只进池，不打伤害
-                    continue;
+                    return;
                 }
                 accumulatedZoneDamage.put(id, pool - damageToDeal);
                 // 毒圈伤害不该造成击退与受击抖动：伤害前后各清一次相关状态。
@@ -616,9 +637,7 @@ public final class ZoneManager {
                             + damageToDeal);
                     accumulatedZoneDamage.put(id, refunded);
                 }
-            }
-            // 断线 / 传走 / 淘汰出本维度的玩家：池子条目随手清掉，不积累垃圾键。
-            accumulatedZoneDamage.keySet().retainAll(inScope);
+
         }
 
         /**
@@ -629,14 +648,14 @@ public final class ZoneManager {
             if (!player.isAlive() || player.isSpectator() || player.isCreative()) {
                 return false;
             }
-            if (DownedManager.INSTANCE.isDowned(id)) {
+            if (DownedManager.current().isDowned(id)) {
                 return false;
             }
-            return !WarmupManager.INSTANCE.isInvincible(id) && !FlightManager.INSTANCE.isInvincible(id);
+            return !WarmupManager.current().isInvincible(id) && !FlightManager.current().isInvincible(id);
         }
 
         /** 清掉击退 / 受击抖动 / 无敌帧残留（伤害源本身已绕过无敌帧，这里只处理手感）。 */
-        private static void clearKnockbackAndFrames(ServerPlayer player) {
+        private static void clearKnockbackAndFrames(net.minecraft.world.entity.LivingEntity player) {
             player.setDeltaMovement(0.0, player.getDeltaMovement().y, 0.0);
             player.hasImpulse = false;
             player.hurtTime = 0;

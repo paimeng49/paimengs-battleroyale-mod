@@ -1,11 +1,15 @@
 package com.paimeng.battleroyale.client;
 
 import com.paimeng.battleroyale.BattleRoyaleMod;
+import com.paimeng.battleroyale.game.GamePhase;
 import com.paimeng.battleroyale.network.PingSync;
 import com.paimeng.battleroyale.team.PingType;
 import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.level.Level;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -42,8 +46,52 @@ public final class ClientPingState {
     }
 
     private static final List<Marker> MARKERS = new ArrayList<>();
+    // 与 MARKERS 同锁；只在新增、移除或过期时重建。
+    private static List<Marker> renderSnapshot;
+
+    /**
+     * [MED-R241 模块一] 上次客户端 tick 观察到的所在维度。标点数据全部属于比赛维度，
+     * 维度一变化（被淘汰传送 / br leave 回大厅 / 结算后被弹出）当场自清，
+     * 不等服务端的 match_phase 包，杜绝跨局 / 跨维度残影。
+     */
+    private static ResourceKey<Level> lastDimension;
 
     private ClientPingState() {
+    }
+
+    /**
+     * [MED-R241 模块一] 收到服务端游戏阶段广播：进入 WAITING（回大厅）或
+     * ENDED（结算完毕）时彻底清空标点缓存与预留的小地图标记。
+     */
+    public static void onMatchPhase(GamePhase phase) {
+        if (phase == null) {
+            return;
+        }
+        if (phase == GamePhase.WAITING || phase == GamePhase.ENDED || phase == GamePhase.PREPARING) {
+            synchronized (MARKERS) {
+                if (!MARKERS.isEmpty()) {
+                    BattleRoyaleMod.LOGGER.info("[Ping] 阶段 {} 到达：清空本局 {} 条标点", phase, MARKERS.size());
+                }
+            }
+            clear();
+        }
+    }
+
+    /**
+     * [MED-R241 模块一] 客户端 tick 维度保险：与 {@code ClientZoneState.expireIfNotIn}
+     * 同款思路——检测到所在维度换了就清空标点。传 null（还没进世界 / 单人暂停菜单
+     * 之外断线）只重置基准，不清正在显示的数据（断线由 DISCONNECT 钩子负责）。
+     */
+    public static void tickDimension(ClientLevel level) {
+        ResourceKey<Level> current = level == null ? null : level.dimension();
+        if (current == null) {
+            lastDimension = null;
+            return;
+        }
+        if (lastDimension != null && !current.equals(lastDimension)) {
+            clear();
+        }
+        lastDimension = current;
     }
 
     /** 收到服务端广播的标点：按类型和归属入列，并登记小地图接口标记。 */
@@ -66,6 +114,7 @@ public final class ClientPingState {
         List<String> staleMapIds = new ArrayList<>();
         synchronized (MARKERS) {
             prune(now);
+            renderSnapshot = null;
             MARKERS.removeIf(old -> {
                 if (old.initiatorUuid().equals(show.initiatorUuid()) && old.type() == show.type()) {
                     if (old.mapMarkId() != null && !old.mapMarkId().isEmpty()) {
@@ -99,6 +148,7 @@ public final class ClientPingState {
                 }
             }
             MARKERS.add(marker);
+            renderSnapshot = null;
         }
     }
 
@@ -107,7 +157,8 @@ public final class ClientPingState {
         long now = System.currentTimeMillis();
         synchronized (MARKERS) {
             prune(now);
-            return new ArrayList<>(MARKERS);
+            if (renderSnapshot == null) renderSnapshot = List.copyOf(MARKERS);
+            return renderSnapshot;
         }
     }
 
@@ -115,14 +166,15 @@ public final class ClientPingState {
     public static void clear() {
         synchronized (MARKERS) {
             MARKERS.clear();
+            renderSnapshot = List.of();
         }
         MarkManager.clear();
     }
 
     /** 调用方持有 MARKERS 锁时调用。 */
     private static void prune(long now) {
-        MARKERS.removeIf(marker -> marker.ttlMs() > 0L
-                && now - marker.bornAtMs() >= marker.ttlMs());
+        if (MARKERS.removeIf(marker -> marker.ttlMs() > 0L
+                && now - marker.bornAtMs() >= marker.ttlMs())) renderSnapshot = null;
     }
 
     /** 找一条临时标记（ENEMY 或队友 WAYPOINT）用于容量保护。 */

@@ -23,6 +23,13 @@ import org.spongepowered.asm.mixin.gen.Accessor;
  */
 @Mixin(ServerGamePacketListenerImpl.class)
 public interface PlayerConnectionAccessor {
+    /**
+     * [BR-NET-连接] 只读诊断：取出这个连接对象本身，用来在日志里打印远端地址。
+     * 1.20.1 的官方映射里该字段是私有的，模组包直接读不到，所以走 accessor。
+     */
+    @Accessor("connection")
+    net.minecraft.network.Connection battleroyale$getConnection();
+
     @Accessor("awaitingPositionFromClient")
     Vec3 battleroyale$getAwaitingPosition();
 

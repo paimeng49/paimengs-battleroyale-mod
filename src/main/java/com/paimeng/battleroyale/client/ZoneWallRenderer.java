@@ -88,7 +88,7 @@ public final class ZoneWallRenderer {
      * 公开 API 无法给 beaconBeam 追加 NO_CULL，所以本类改为<b>每个四边形正反各发一次顶点</b>
      * （外侧面 + 内侧面，法线随朝向翻转）——无论图层开不开剔除，两侧都必然可见。
      */
-    private static final RenderType ZONE_WALL = RenderType.beaconBeam(SOLID_WHITE_TEXTURE, true);
+    static final RenderType ZONE_WALL = RenderType.beaconBeam(SOLID_WHITE_TEXTURE, true);
 
     /**
      * [r130] 墙体视距裁剪阈值（世界格）：实时圈边缘到相机的最近距离超过它就整圈跳过。

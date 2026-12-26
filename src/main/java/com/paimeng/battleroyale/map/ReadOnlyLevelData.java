@@ -23,6 +23,24 @@ public class ReadOnlyLevelData implements ServerLevelData {
 
     private final ServerLevelData delegate;
 
+    // 极寒比赛只在内存里保存本维度的天气，绝不写回主世界。
+    public static final class FrozenWeather extends ReadOnlyLevelData {
+        private int clearTime = 6000, rainTime, thunderTime;
+        private boolean raining, thundering;
+
+        public FrozenWeather(ServerLevelData delegate) { super(delegate); }
+        @Override public int getClearWeatherTime() { return clearTime; }
+        @Override public void setClearWeatherTime(int ticks) { clearTime = ticks; }
+        @Override public int getRainTime() { return rainTime; }
+        @Override public void setRainTime(int ticks) { rainTime = ticks; }
+        @Override public int getThunderTime() { return thunderTime; }
+        @Override public void setThunderTime(int ticks) { thunderTime = ticks; }
+        @Override public boolean isRaining() { return raining; }
+        @Override public void setRaining(boolean value) { raining = value; }
+        @Override public boolean isThundering() { return thundering; }
+        @Override public void setThundering(boolean value) { thundering = value; }
+    }
+
     public ReadOnlyLevelData(ServerLevelData delegate) {
         this.delegate = delegate;
     }

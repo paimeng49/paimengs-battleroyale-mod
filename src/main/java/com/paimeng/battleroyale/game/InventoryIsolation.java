@@ -170,9 +170,9 @@ public final class InventoryIsolation {
                         player.getGameProfile().getName());
                 return; // 还在局内：等结算 / leave 返还
             }
-            GamePhase phase = GameManager.INSTANCE.getPhase();
-            boolean participant = MatchTeamManager.INSTANCE.isAssigned(id)
-                    || GameManager.INSTANCE.isJoined(player.getGameProfile().getName());
+            GamePhase phase = GameManager.current().getPhase();
+            boolean participant = MatchTeamManager.current().isAssigned(id)
+                    || GameManager.current().isJoined(player.getGameProfile().getName());
             if (phase.isActiveMatch() && participant) {
                 // 对局还没结束而他此刻在大厅（比如被判逃后 leave 传送失败）：
                 // 不抢先发，等统一结算 / 下次 leave 路径，避免与在局状态打架。

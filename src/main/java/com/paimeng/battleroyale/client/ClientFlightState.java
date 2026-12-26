@@ -1,5 +1,6 @@
 package com.paimeng.battleroyale.client;
 
+import com.paimeng.battleroyale.BattleRoyaleMod;
 import com.paimeng.battleroyale.map.GameWorldManager;
 import com.paimeng.battleroyale.map.MapManager;
 import com.paimeng.battleroyale.network.FlightSync;
@@ -49,6 +50,8 @@ public final class ClientFlightState {
      */
     private static volatile boolean planeRunning;
     private static volatile boolean airdropRoute;
+    /** [BR-AIRDROP-DIAG] 每条航线只报一次"对表被门槛卡住"，防刷屏。 */
+    private static volatile boolean tickGateWarned;
 
     private static volatile boolean active;
     private static volatile String mapId = "";
@@ -86,6 +89,8 @@ public final class ClientFlightState {
         }
         if (!payload.active()) {
             // 航线结束：收线收机，但保留 mapId 供日志排查
+            BattleRoyaleMod.LOGGER.info("[BR-CLIENT-FLIGHT] 收到航线收机包（active=false）：mapId={}，当前空投航线={} —— 地图线与飞机即刻收起",
+                    payload.mapId(), airdropRoute);
             active = false;
             planeRunning = false;
             clockAnchored = false;
@@ -95,6 +100,7 @@ public final class ClientFlightState {
         // 新包无论是普通航线还是空投航线都彻底覆盖旧状态，重置时间轴和进度缓存。
         clockAnchored = false;
         planeRunning = false;
+        tickGateWarned = false;
         airdropRoute = payload.isAirdrop();
         mapId = payload.mapId() == null ? "" : payload.mapId();
         startX = payload.ax();
@@ -120,6 +126,19 @@ public final class ClientFlightState {
         planeRunning = speed > 1.0e-9;
         jumpSent = false;
         active = true;
+        // [BR-AIRDROP-DIAG] 客户端收到航线包：这是"空投飞机不飞"排查链的第一环。
+        if (payload.isAirdrop()) {
+            BattleRoyaleMod.LOGGER.info("[BR-CLIENT-FLIGHT] 收到空投航线包：A({},{}) -> B({},{})，长度 {} 格，速度 {} 格/tick，flightY {}，startTick {}，mapId={}",
+                    payload.ax(), payload.az(), payload.bx(), payload.bz(),
+                    String.format("%.1f", len), payload.speed(), payload.flightY(),
+                    payload.startTick(), payload.mapId());
+            if (payload.speed() <= 1.0e-9) {
+                BattleRoyaleMod.LOGGER.warn("[BR-CLIENT-FLIGHT] 空投航线包速度为 0！客户端纯函数将永远停在起点 A —— 检查服务端 flightSpeed 下发");
+            }
+            if (len < 10.0) {
+                BattleRoyaleMod.LOGGER.warn("[BR-CLIENT-FLIGHT] 空投航线长度仅 {} 格（<10）：飞机一动就到终点 —— 检查服务端 A/B 退化", len);
+            }
+        }
     }
 
     /**
@@ -138,11 +157,20 @@ public final class ClientFlightState {
     public static void applyTick(long serverTime, int progressTicks, long clientTime) {
         if (!active || progressTicks < 0) {
             if (progressTicks < 0) {
+                if (planeRunning && airdropRoute) {
+                    BattleRoyaleMod.LOGGER.info("[BR-CLIENT-FLIGHT] 收到空投飞机收机哨兵（progressTicks=-1，serverTime={}）：客户端停画飞机", serverTime);
+                }
                 planeRunning = false; // 到终点：收机（地图线保留，等 active=false 收）
             }
             return;
         }
         if (!planeRunning || speed <= 1.0e-9 || !Double.isFinite(startTick) || clientTime <= 0L) {
+            // [BR-AIRDROP-DIAG] 对表被卡住的三种形态各报一次（不刷屏：每条航线只报一次）。
+            if (!clockAnchored && !tickGateWarned && airdropRoute) {
+                tickGateWarned = true;
+                BattleRoyaleMod.LOGGER.warn("[BR-CLIENT-FLIGHT] 空投 tick 包未到对表门槛：planeRunning={}，speed={}，clientTime={}（serverTime={} progress={}）",
+                        planeRunning, speed, clientTime, serverTime, progressTicks);
+            }
             return; // 还没进世界（时间读数无效）：等下一发包，绝不拿 0 纪元去锚
         }
         if (!clockAnchored) {
@@ -152,6 +180,11 @@ public final class ClientFlightState {
             // 根源消除。此后整段飞行绝对静默：startTick、speed 永不改动。
             startTick = clientTime - progressTicks;
             clockAnchored = true;
+            // [BR-AIRDROP-DIAG] 对表成功 = 客户端纯函数开始输出移动坐标。
+            if (airdropRoute) {
+                BattleRoyaleMod.LOGGER.info("[BR-CLIENT-FLIGHT] 空投飞机已对表锚定：startTick={}（clientTime={} - progress={}），速度 {} 格/tick，长度 {} 格",
+                        startTick, clientTime, progressTicks, speed, length);
+            }
         }
         // 后续 tick 包：绝对静默，不做任何校正、不写任何状态。
     }
@@ -162,6 +195,7 @@ public final class ClientFlightState {
         clockAnchored = false;
         planeRunning = false;
         airdropRoute = false;
+        tickGateWarned = false;
         mapId = "";
         startX = 0;
         startZ = 0;
@@ -227,6 +261,27 @@ public final class ClientFlightState {
         return clockAnchored;
     }
 
+    // ---- [BR-AIRDROP-DIAG] 诊断专用只读访问器（渲染器每秒汇报门槛卡点用）----
+    public static boolean isAirdropRoute() {
+        return airdropRoute;
+    }
+
+    public static boolean isPlaneRunning() {
+        return planeRunning;
+    }
+
+    public static double speedForDiag() {
+        return speed;
+    }
+
+    public static double lengthForDiag() {
+        return length;
+    }
+
+    public static String mapIdForDiag() {
+        return mapId;
+    }
+
     /**
      * 沿程位移 travel = speed × (time − startTick)，硬夹取 [0, length]
      * （与服务端同款夹取）。[BR-SILENT] startTick 首包锚定后恒定不变、speed
@@ -249,6 +304,22 @@ public final class ClientFlightState {
     /** 时刻 time 的渲染 Z。 */
     public static double planeZAt(double time) {
         return az + dirZ * travelAt(time);
+    }
+
+    /**
+     * [BR-C130-V2] 航线进度 [0, 1]：travel / length，同样硬夹取。
+     * 渲染器只在 {@code 0 <= progress < 1} 时画飞机、转螺旋桨；
+     * length 尚未锚定（还没收到首包）时返回 1（=不画），避免飞机糊在起点。
+     */
+    public static double progressAt(double time) {
+        if (!(length > 1.0e-9)) {
+            return 1.0;
+        }
+        double ratio = travelAt(time) / length;
+        if (!Double.isFinite(ratio)) {
+            return 1.0;
+        }
+        return ratio < 0.0 ? 0.0 : (ratio > 1.0 ? 1.0 : ratio);
     }
 
     /** 渲染 Y：航线全程恒定高度。 */
@@ -274,7 +345,7 @@ public final class ClientFlightState {
         }
         ResourceLocation value = worldKey.location();
         if (GameWorldManager.DIMENSION_NAMESPACE.equals(value.getNamespace())) {
-            return MapManager.safeId(mapId).toLowerCase().equals(value.getPath());
+            return MapManager.safeId(mapId).toLowerCase().equals(GameWorldManager.mapPath(value.getPath()));
         }
         return true;
     }

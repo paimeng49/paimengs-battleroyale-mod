@@ -1,4 +1,5 @@
 package com.paimeng.battleroyale.game;
+import com.paimeng.battleroyale.match.RoomManager;
 
 import com.paimeng.battleroyale.event.GameStateChangedEvent;
 import com.paimeng.battleroyale.event.PlayerEliminatedEvent;
@@ -38,7 +39,7 @@ import java.util.UUID;
  */
 public final class SettlementNotifier {
 
-    public static final SettlementNotifier INSTANCE = new SettlementNotifier();
+    public static SettlementNotifier current() { return RoomManager.service(SettlementNotifier.class, SettlementNotifier::new); }
 
     /** 上一次统计的存活队伍数（-1 = 本局还没开始统计）。 */
     private int lastAliveTeams = -1;
@@ -64,15 +65,15 @@ public final class SettlementNotifier {
         if (server == null) {
             return;
         }
-        ServerPlayer victim = event.player();
+        if (!(event.player() instanceof ServerPlayer victim)) return;
         UUID victimId = victim.getUUID();
 
         // 1) 淘汰提示（Actionbar）：看队里还有没有没被淘汰的队友
-        MatchTeam team = MatchTeamManager.INSTANCE.teamOf(victimId);
+        MatchTeam team = MatchTeamManager.current().teamOf(victimId);
         if (team != null) {
             boolean teammatesFighting = false;
             for (UUID memberId : team.memberIds()) {
-                if (!memberId.equals(victimId) && !MatchTeamManager.INSTANCE.wasEliminatedThisMatch(memberId)) {
+                if (!memberId.equals(victimId) && !MatchTeamManager.current().wasEliminatedThisMatch(memberId)) {
                     teammatesFighting = true;
                     break;
                 }
@@ -85,7 +86,7 @@ public final class SettlementNotifier {
         }
 
         // 2) 存活队伍数跃迁：前三 / 冠军
-        int alive = MatchTeamManager.INSTANCE.aliveTeamCount();
+        int alive = MatchTeamManager.current().aliveTeamCount();
         if (alive < 0) {
             return; // 本局未激活
         }
@@ -93,7 +94,7 @@ public final class SettlementNotifier {
         // 第一条淘汰事件的上一状态就是开局队伍数，不能只记基线后返回，
         // 否则 4→3、2→1 的关键提示会被永远吞掉。
         if (prev < 0) {
-            prev = MatchTeamManager.INSTANCE.startedTeamCount();
+            prev = MatchTeamManager.current().startedTeamCount();
         }
         lastAliveTeams = alive;
         // 口径：存活队伍数 <= 3 即触发前三提示（一次团灭跨多级也能命中），
@@ -113,7 +114,7 @@ public final class SettlementNotifier {
             resetMatchState();
         } else if (event.to() == GamePhase.ENDED
                 && !winnerShown
-                && MatchTeamManager.INSTANCE.aliveTeamCount() == 1) {
+                && MatchTeamManager.current().aliveTeamCount() == 1) {
             // 单队测试局没有淘汰事件，RUNNING 首 tick 直接结束时在这里补发吃鸡 Title。
             winnerShown = true;
             announceWinner(event.server());
@@ -129,7 +130,7 @@ public final class SettlementNotifier {
         if (requestedPlayer != null) {
             targets.add(requestedPlayer);
         } else {
-            for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+            for (ServerPlayer player : RoomManager.players(server)) {
                 if (com.paimeng.battleroyale.util.BrText.inGameWorld(player)) {
                     targets.add(player);
                 }
@@ -140,10 +141,10 @@ public final class SettlementNotifier {
         }
         winnerShown = true;
         top3Shown = true;
-        VictoryFireworks.INSTANCE.start(targets);
+        VictoryFireworks.current().start(targets);
         for (ServerPlayer target : targets) {
             sendTitle(target, "大吉大利，今晚吃鸡！", ChatFormatting.GOLD,
-                    "本局击杀数：" + StatsManager.INSTANCE.killsOf(target.getUUID()), ChatFormatting.YELLOW);
+                    "本局击杀数：" + StatsManager.current().killsOf(target.getUUID()), ChatFormatting.YELLOW);
             target.playSound(SoundEvents.UI_TOAST_CHALLENGE_COMPLETE, 1.0f, 1.0f);
         }
         BrText.broadcast(server, "【大逃杀】调试结算：已强制触发吃鸡流程。");
@@ -174,10 +175,10 @@ public final class SettlementNotifier {
             return;
         }
         List<ServerPlayer> championMembers = onlineMembers(server, champion);
-        VictoryFireworks.INSTANCE.start(championMembers);
+        VictoryFireworks.current().start(championMembers);
         for (ServerPlayer member : championMembers) {
             sendTitle(member, "大吉大利，今晚吃鸡！", ChatFormatting.GOLD,
-                    "本局击杀数：" + StatsManager.INSTANCE.killsOf(member.getUUID()), ChatFormatting.YELLOW);
+                    "本局击杀数：" + StatsManager.current().killsOf(member.getUUID()), ChatFormatting.YELLOW);
             member.playSound(SoundEvents.UI_TOAST_CHALLENGE_COMPLETE, 1.0f, 1.0f);
         }
     }
@@ -185,9 +186,9 @@ public final class SettlementNotifier {
     /** 当前还有"未淘汰队员"的队伍列表（判定前淘汰名册已由 MatchTeamManager 更新）。 */
     private static List<MatchTeam> aliveTeams(MinecraftServer server) {
         List<MatchTeam> result = new ArrayList<>();
-        for (MatchTeam team : MatchTeamManager.INSTANCE.teams()) {
+        for (MatchTeam team : MatchTeamManager.current().teams()) {
             for (UUID memberId : team.memberIds()) {
-                if (!MatchTeamManager.INSTANCE.wasEliminatedThisMatch(memberId)) {
+                if (!MatchTeamManager.current().wasEliminatedThisMatch(memberId)) {
                     result.add(team);
                     break;
                 }
@@ -200,10 +201,10 @@ public final class SettlementNotifier {
     private static List<ServerPlayer> onlineMembers(MinecraftServer server, MatchTeam team) {
         List<ServerPlayer> result = new ArrayList<>();
         for (UUID memberId : team.memberIds()) {
-            if (MatchTeamManager.INSTANCE.wasEliminatedThisMatch(memberId)) {
+            if (MatchTeamManager.current().wasEliminatedThisMatch(memberId)) {
                 continue;
             }
-            ServerPlayer player = server.getPlayerList().getPlayer(memberId);
+            ServerPlayer player = RoomManager.player(server, memberId);
             if (player != null) {
                 result.add(player);
             }

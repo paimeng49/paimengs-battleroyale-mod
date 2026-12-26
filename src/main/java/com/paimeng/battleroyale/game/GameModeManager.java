@@ -1,4 +1,5 @@
 package com.paimeng.battleroyale.game;
+import com.paimeng.battleroyale.match.RoomManager;
 
 import com.paimeng.battleroyale.BattleRoyaleMod;
 import com.paimeng.battleroyale.event.GameStateChangedEvent;
@@ -76,13 +77,13 @@ public final class GameModeManager {
         }
         int scanned = 0;
         int applied = 0;
-        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+        for (ServerPlayer player : RoomManager.players(server)) {
             if (!GameWorldManager.isGameWorld(player.level().dimension()) || !isParticipant(player)) {
                 continue;
             }
             scanned++;
             // 只有名册明确标记为 ELIMINATED 才能保持旁观；手动切旁观不能绕过开局模式下发。
-            if (MatchTeamManager.INSTANCE.wasEliminatedThisMatch(player.getUUID())) {
+            if (MatchTeamManager.current().wasEliminatedThisMatch(player.getUUID())) {
                 continue;
             }
             try {
@@ -123,7 +124,7 @@ public final class GameModeManager {
         if (!GameWorldManager.isGameWorld(player.level().dimension())) {
             return;
         }
-        if (MatchTeamManager.INSTANCE.wasEliminatedThisMatch(player.getUUID())) {
+        if (MatchTeamManager.current().wasEliminatedThisMatch(player.getUUID())) {
             setMode(player, GameType.SPECTATOR);
             return;
         }
@@ -165,7 +166,7 @@ public final class GameModeManager {
     // ------------------------------------------------------------------
 
     private void applyPhaseMode(ServerPlayer player) {
-        GamePhase phase = GameManager.INSTANCE.getPhase();
+        GamePhase phase = GameManager.current().getPhase();
         switch (phase) {
             case WAITING, PREPARING -> setMode(player, GameType.ADVENTURE);
             case FLIGHT, RUNNING -> setMode(player, GameType.SURVIVAL);
@@ -206,8 +207,8 @@ public final class GameModeManager {
 
     /** 参赛者 = 本局名单 / 本局已分配队伍 / 等待队列，三者其一。管理员不算。 */
     private boolean isParticipant(ServerPlayer player) {
-        return MatchTeamManager.INSTANCE.isAssigned(player.getUUID())
-                || GameManager.INSTANCE.isJoined(player.getGameProfile().getName())
-                || MapQueue.INSTANCE.waitingMapOf(player.getUUID()) != null;
+        return MatchTeamManager.current().isAssigned(player.getUUID())
+                || GameManager.current().isJoined(player.getGameProfile().getName())
+                || MapQueue.current().waitingMapOf(player.getUUID()) != null;
     }
 }

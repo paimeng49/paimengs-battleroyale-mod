@@ -1,4 +1,5 @@
 package com.paimeng.battleroyale.network;
+import com.paimeng.battleroyale.match.RoomManager;
 
 import com.paimeng.battleroyale.BattleRoyaleMod;
 import com.paimeng.battleroyale.game.FlightManager;
@@ -52,7 +53,7 @@ public final class FlightSync {
     public static void registerServer() {
         ServerPlayNetworking.registerGlobalReceiver(JUMP_CHANNEL,
                 (server, player, handler, buf, sender) ->
-                        server.execute(() -> FlightManager.INSTANCE.handleParachute(player)));
+                        server.execute(() -> RoomManager.run(player, () -> FlightManager.current().handleParachute(player))));
     }
 
     /**

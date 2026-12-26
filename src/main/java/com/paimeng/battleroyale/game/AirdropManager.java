@@ -1,8 +1,10 @@
 package com.paimeng.battleroyale.game;
+import com.paimeng.battleroyale.match.RoomManager;
 
 import com.paimeng.battleroyale.BattleRoyaleMod;
 import com.paimeng.battleroyale.map.GameMap;
 import com.paimeng.battleroyale.map.GameWorldManager;
+import com.paimeng.battleroyale.network.AirdropSync;
 import com.paimeng.battleroyale.network.FlightSync;
 import com.paimeng.battleroyale.event.ZoneStageChangedEvent;
 import com.paimeng.battleroyale.zone.ZoneManager;
@@ -61,7 +63,7 @@ import java.util.UUID;
  */
 public final class AirdropManager {
 
-    public static final AirdropManager INSTANCE = new AirdropManager();
+    public static AirdropManager current() { return RoomManager.service(AirdropManager.class, AirdropManager::new); }
 
     /** 航线投放点直接取白圈圆心最近点，不再使用随机进度候选。 */
     /** 空投箱每次落地的物资组数下限 / 上限。 */
@@ -75,6 +77,8 @@ public final class AirdropManager {
     private static final int MAX_TRACKED_CRATES = 64;
     /** 区块未加载时最多追多久（tick）后放弃（20 分钟）。 */
     private static final int CRATE_TRACK_TIMEOUT = 20 * 60 * GameRules.TICKS_PER_SECOND;
+    /** [BR-AIRDROP-MARK] 落点标记台账存活时长：60 秒（与客户端 ClientAirdropState.TTL_TICKS 同口径）。 */
+    private static final int MARKER_TTL_TICKS = 60 * GameRules.TICKS_PER_SECOND;
 
     private static final Random RANDOM = new Random();
 
@@ -84,6 +88,10 @@ public final class AirdropManager {
     private final List<TrackedCrate> crates = new ArrayList<>();
     /** 落地成功的空投箱光柱（每 10 tick 补一发粒子，玩家争夺地标）。 */
     private final List<Beam> beams = new ArrayList<>();
+    /** [BR-AIRDROP-MARK] 落点标记台账：id → 标记，投放瞬间登记，广播 / 撤标 / 重连补发的数据源。 */
+    private final Map<Integer, DropMarker> markers = new LinkedHashMap<>();
+    /** [BR-AIRDROP-MARK] 标记自增 id（只在服务端主线程分配，绝不复用）。 */
+    private int nextMarkerId = 1;
     /** 空投箱台账（维度 → 坐标）：安全重置按台账清箱，口径同死亡箱 / 物资箱。 */
     private static final Map<ResourceKey<Level>, List<BlockPos>> AIRDROP_BOXES = new LinkedHashMap<>();
 
@@ -100,7 +108,7 @@ public final class AirdropManager {
         if (server == null) {
             return;
         }
-        for (ServerLevel world : server.getAllLevels()) {
+        for (ServerLevel world : RoomManager.levels(server)) {
             ResourceKey<Level> key = world.dimension();
             if (!GameWorldManager.isGameWorld(key)) {
                 continue;
@@ -134,6 +142,19 @@ public final class AirdropManager {
         states.clear();
         crates.clear();
         beams.clear();
+        // [BR-AIRDROP-MARK] 对局结束 / 重开：广播撤掉所有落点标记，台账清零。
+        if (!markers.isEmpty()) {
+            Set<ResourceKey<Level>> dims = new HashSet<>();
+            for (DropMarker marker : markers.values()) {
+                dims.add(marker.dimension);
+            }
+            markers.clear();
+            if (server != null) {
+                for (ResourceKey<Level> dim : dims) {
+                    AirdropSync.broadcastClear(server.getLevel(dim));
+                }
+            }
+        }
     }
 
     /**
@@ -166,7 +187,7 @@ public final class AirdropManager {
 
     /** 关服 / 全局重置兜底：空投箱台账整体作废。 */
     public static void clearTracking() {
-        AIRDROP_BOXES.clear();
+        RoomManager.clearLedger(AIRDROP_BOXES);
     }
 
     // ==================================================================
@@ -201,37 +222,85 @@ public final class AirdropManager {
         if (world == null) {
             return;
         }
-        ZoneManager.ZoneRuntime zone = ZoneManager.INSTANCE.runtimeAt(key);
+        ZoneManager.ZoneRuntime zone = ZoneManager.current().runtimeAt(key);
         ZoneSnapshot snapshot = zone == null ? null : zone.snapshot();
         if (snapshot == null || !snapshot.active() || snapshot.whiteRadius() <= 0.0
                 || !Double.isFinite(snapshot.whiteCenterX()) || !Double.isFinite(snapshot.whiteCenterZ())) {
             BattleRoyaleMod.LOGGER.warn("[BR-AIRDROP] 地图 {} 当前没有有效白圈，跳过第 {} 阶段空投", state.map.mapId, stageNumber);
             return;
         }
-        // 每次空投都以当前白圈为中心重算航线：A/B 位于白圈外 500 格，直线穿过圆心。
-        double angle = RANDOM.nextDouble() * Math.PI * 2.0;
-        double dirX = Math.cos(angle);
-        double dirZ = Math.sin(angle);
-        double distance = snapshot.whiteRadius() + 500.0;
-        double ax = snapshot.whiteCenterX() - dirX * distance;
-        double az = snapshot.whiteCenterZ() - dirZ * distance;
-        double bx = snapshot.whiteCenterX() + dirX * distance;
-        double bz = snapshot.whiteCenterZ() + dirZ * distance;
-        FlightManager.RouteLine route = FlightManager.RouteLine.create(key, state.map.mapId,
-                ax, az, bx, bz, Math.min(FlightManager.FLIGHT_HEIGHT, world.getMaxBuildHeight() - 5.0),
-                state.map.flightSpeed);
+        // 在白圈内按面积均匀随机选择落点，避免落点集中在圆心。
+        double cx = snapshot.whiteCenterX();
+        double cz = snapshot.whiteCenterZ();
+        double radius = snapshot.whiteRadius();
+
+        // [BR-AIRDROP-DIAG] [BR-AIRDROP-GUARD] 航线生成带保险：A/B 退化（距离 < 10 格，
+        // 一 tick 就到终点 = "瞬间收机"）就整条重roll，最多 3 次；3 次全坏才放弃本轮空投。
+        // [BR-FLIGHT-SPEED] 速度读地图配置 map.flightSpeed，坏值兜底 4.0，绝不为 0。
+        double flightSpeed = Math.max(0.5, FlightManager.effectiveFlightSpeed(state.map));
+        FlightManager.RouteLine route = null;
+        double dropX = 0.0;
+        double dropZ = 0.0;
+        for (int attempt = 1; attempt <= 3; attempt++) {
+            double angle = RANDOM.nextDouble() * Math.PI * 2.0;
+            double distance = radius * Math.sqrt(RANDOM.nextDouble());
+            double candDropX = cx + distance * Math.cos(angle);
+            double candDropZ = cz + distance * Math.sin(angle);
+
+            // 随机方向生成一条穿过落点的直线，端点延伸到白圈外 500 格。
+            double routeAngle = RANDOM.nextDouble() * Math.PI * 2.0;
+            double dirX = Math.cos(routeAngle);
+            double dirZ = Math.sin(routeAngle);
+            double extendLength = radius + 500.0;
+            double ax = candDropX - extendLength * dirX;
+            double az = candDropZ - extendLength * dirZ;
+            double bx = candDropX + extendLength * dirX;
+            double bz = candDropZ + extendLength * dirZ;
+            double rawLength = Math.hypot(bx - ax, bz - az);
+            if (!Double.isFinite(ax) || !Double.isFinite(az) || !Double.isFinite(bx) || !Double.isFinite(bz)
+                    || !Double.isFinite(rawLength) || rawLength < 10.0) {
+                BattleRoyaleMod.LOGGER.warn("[BR-AIRDROP] 地图 {} 第 {} 次生成航线退化（A/B 距离 {}，要求 >= 10 格），重roll",
+                        state.map.mapId, attempt, rawLength);
+                continue;
+            }
+            route = FlightManager.RouteLine.create(key, state.map.mapId,
+                    ax, az, bx, bz, Math.min(FlightManager.FLIGHT_HEIGHT, world.getMaxBuildHeight() - 5.0),
+                    flightSpeed);
+            dropX = candDropX;
+            dropZ = candDropZ;
+            break;
+        }
+        if (route == null) {
+            BattleRoyaleMod.LOGGER.warn("[BR-AIRDROP] 地图 {} 连续 3 次生成不出有效空投航线，放弃第 {} 阶段空投（白圈半径 {}）",
+                    state.map.mapId, stageNumber, radius);
+            return; // 不占用本阶段触发资格，下轮同类事件可重试
+        }
+
         state.usedStages.add(stageNumber);
         state.triggered++;
-        Plane plane = new Plane(route, world.getGameTime(), snapshot.whiteCenterX(), snapshot.whiteCenterZ());
+        Plane plane = new Plane(route, world.getGameTime(), dropX, dropZ);
         state.plane = plane;
+
+        // [BR-AIRDROP-DIAG] 排查四件套：速度、A/B 是否退化、发包前坐标是否全零。
+        BattleRoyaleMod.LOGGER.info("[BR-AIRDROP] 空投飞机速度={} 格/tick（map.flightSpeed={}），航线长度={} 格（要求 >= 10），飞完全程约 {} tick",
+                route.speed, state.map.flightSpeed, (int) route.length, route.totalTicks);
+        boolean badPacket = (!Double.isFinite(route.ax) || !Double.isFinite(route.az)
+                || !Double.isFinite(route.bx) || !Double.isFinite(route.bz)
+                || route.speed <= 1.0e-9
+                || (route.ax == 0.0 && route.az == 0.0 && route.bx == 0.0 && route.bz == 0.0));
+        if (badPacket) {
+            BattleRoyaleMod.LOGGER.error("[BR-AIRDROP] 即将发给客户端的 FlightSync 航线包内容非法：A({},{}) B({},{}) 速度 {} —— 客户端会收不到飞机！",
+                    route.ax, route.az, route.bx, route.bz, route.speed);
+        }
         for (ServerPlayer player : new ArrayList<>(world.getPlayers(p -> true))) {
             FlightSync.sendAirdropRoute(player, true, route.mapId,
                     route.ax, route.az, route.bx, route.bz,
                     plane.startTick, route.speed, route.flightY);
         }
-        BattleRoyaleMod.LOGGER.info("[BR-AIRDROP] 空投航线已生成 A->B，投放点 X Z：A({},{}) -> B({},{})，最近点 ({},{})",
+        BattleRoyaleMod.LOGGER.info("[BR-AIRDROP] 空投航线包已发给 {} 名玩家：A({},{}) -> B({},{})，投放点 ({},{})，速度 {}，flightY {}，startTick {}",
+                world.getPlayers(p -> true).size(),
                 (int) route.ax, (int) route.az, (int) route.bx, (int) route.bz,
-                (int) snapshot.whiteCenterX(), (int) snapshot.whiteCenterZ());
+                (int) dropX, (int) dropZ, route.speed, (int) route.flightY, plane.startTick);
     }
 
     // ==================================================================
@@ -242,7 +311,7 @@ public final class AirdropManager {
         if (server == null || states.isEmpty()) {
             return;
         }
-        if (GameManager.INSTANCE.getPhase() != GamePhase.RUNNING) {
+        if (GameManager.current().getPhase() != GamePhase.RUNNING) {
             return; // 双保险：正常生命周期里离开 RUNNING 已 stop()
         }
         for (DimState state : states.values()) {
@@ -255,6 +324,7 @@ public final class AirdropManager {
         }
         tickCrates(server);
         tickBeams(server);
+        tickMarkers(server);
     }
 
     /** 空投飞机推进 + 到点投放。 */
@@ -264,20 +334,28 @@ public final class AirdropManager {
             return;
         }
         FlightManager.RouteLine route = plane.route;
+        // [BR-AIRDROP-GUARD] 速度保险：任何路径进来 0/坏值都夹回 >= 0.5，绝不卡死在原地。
+        if (!Double.isFinite(route.speed) || route.speed < 0.5) {
+            BattleRoyaleMod.LOGGER.warn("[BR-AIRDROP] 检测到非法空投航线速度 {}，按 0.5 格/tick 兜底推进", route.speed);
+        }
         plane.ticks++;
-        double travel = Math.min(plane.ticks * route.speed, route.length);
+        double effSpeed = Double.isFinite(route.speed) ? Math.max(0.5, route.speed) : 0.5;
+        double travel = Math.min(plane.ticks * effSpeed, route.length);
         if (plane.ticks % 20 == 0) {
-            BattleRoyaleMod.LOGGER.info("[BR-AIRDROP] 飞机进度 {}/{}", travel, plane.dropDistance);
+            // [BR-AIRDROP-DIAG] 服务端权威位置：与客户端纯函数采样同一条直线。
+            double px = route.ax + route.dirX * travel;
+            double pz = route.az + route.dirZ * travel;
+            BattleRoyaleMod.LOGGER.info("[BR-AIRDROP] 飞机 tick {}，位置({}, {}, {})，进度 {}/{}（投放点 {}），速度 {}",
+                    plane.ticks, (int) px, (int) route.flightY, (int) pz,
+                    (int) travel, (int) route.length, (int) plane.dropDistance, route.speed);
         }
 
-        // 强制投放：航线穿过白圈圆心，飞机到达“距圆心最近”的点时只投放一次。
+        // 强制投放：飞机到达随机航线中点，也就是随机落点正上方时，只投放一次。
         if (!plane.dropped && travel >= plane.dropDistance) {
-            double px = route.ax + route.dirX * plane.dropDistance;
-            double pz = route.az + route.dirZ * plane.dropDistance;
-            spawnCrate(world, px, pz, route.flightY);
+            spawnCrate(world, plane.dropX, plane.dropZ, route.flightY);
             plane.dropped = true;
-            BattleRoyaleMod.LOGGER.info("[BR-AIRDROP] 地图 {} 飞机到达距白圈圆心最近点（{},{}）强制投放空投",
-                    state.map.mapId, (int) px, (int) pz);
+            BattleRoyaleMod.LOGGER.info("[BR-AIRDROP] 地图 {} 飞机到达随机航线中点（{},{}）强制投放空投",
+                    state.map.mapId, (int) plane.dropX, (int) plane.dropZ);
         }
 
         boolean reachedB = travel >= route.length - 1.0e-6;
@@ -307,9 +385,49 @@ public final class AirdropManager {
         }
     }
 
+    /**
+     * [BR-AIRDROP-MAP] 给中途重连 / 新进维度的玩家补发正在飞的空投航线：
+     * 航线包只在建立瞬间广播一次，飞行约半分钟窗口里重连的玩家原本什么都
+     * 收不到——既没橙色航线也没小地图橙点。这里按服务端权威状态精准补一发
+     * begin 包（speed/startTick 用真实值，客户端等下一发 flight_tick 包即锚定，
+     * tick 包本来就每 tick 广播全维度，重连者自动在收）。
+     */
+    public void resendActiveRoute(ServerPlayer player) {
+        if (player == null) {
+            return;
+        }
+        DimState state = states.get(player.level().dimension());
+        Plane plane = state == null ? null : state.plane;
+        if (plane == null || plane.closed || plane.endedSyncSent) {
+            return;
+        }
+        FlightManager.RouteLine route = plane.route;
+        FlightSync.sendAirdropRoute(player, true, route.mapId,
+                route.ax, route.az, route.bx, route.bz,
+                plane.startTick, route.speed, route.flightY);
+        // 立即补一发当前权威进度：玩家不必等下一 tick 就能看到飞机在航线上起飞。
+        FlightSync.sendTick(player, player.level().getGameTime(), plane.ticks);
+    }
+
+    /**
+     * [BR-AIRDROP-MARK] 给中途重连 / 新进维度的玩家补发还在锚定期内的落点标记。
+     * 标记只在投放瞬间广播一次，60 秒窗口里重连的玩家原本看不到正在倒计时的落点。
+     */
+    public void resendActiveMarkers(ServerPlayer player) {
+        if (player == null || markers.isEmpty()) {
+            return;
+        }
+        ResourceKey<Level> dim = player.level().dimension();
+        for (DropMarker marker : markers.values()) {
+            if (marker.dimension.equals(dim)) {
+                AirdropSync.sendAdd(player, marker.id, marker.x, marker.z);
+            }
+        }
+    }
+
     /** 本轮白圈（下一目标圆）是否罩住这个平面坐标。 */
     private boolean isInsideWhiteCircle(ResourceKey<Level> key, double x, double z) {
-        ZoneManager.ZoneRuntime runtime = ZoneManager.INSTANCE.runtimeAt(key);
+        ZoneManager.ZoneRuntime runtime = ZoneManager.current().runtimeAt(key);
         if (runtime == null) {
             return false;
         }
@@ -338,12 +456,16 @@ public final class AirdropManager {
                     added, crate.getStringUUID(), (int) x, (int) flightY, (int) z, crates.size() + 1);
             if (added) {
                 crates.add(new TrackedCrate(world.dimension(), crate.getUUID(), x, flightY, z));
+                // [BR-AIRDROP-MARK] 吐出实体的瞬间广播精确落点（下落纯垂直，X/Z 即落地坐标）。
+                addMarker(world, crate.getUUID(), x, z, null);
             } else {
                 BattleRoyaleMod.LOGGER.warn("[BR-AIRDROP] 空投实体未能加入世界（addFreshEntity 返回 false），"
                         + "改为直接兜底放置：({},{})", (int) x, (int) z);
                 BlockPos landed = forcePlaceCrate(world, Mth.floor(x), Mth.floor(z), Mth.floor(flightY));
                 if (landed != null) {
                     finalizeCrate(world, landed);
+                    // 兜底直接放箱：没有下落实体，标记从落地坐标起算。
+                    addMarker(world, null, landed.getX() + 0.5, landed.getZ() + 0.5, landed);
                 }
             }
         } catch (Throwable t) {
@@ -470,6 +592,17 @@ public final class AirdropManager {
         }
         world.setBlockAndUpdate(target, Blocks.RED_SHULKER_BOX.defaultBlockState());
         finalizeCrate(world, target);
+        // [BR-AIRDROP-MARK] 把落点标记钉到潜影盒实际坐标；箱子之后被舔光销毁时
+        // 由 tickMarkers 检查方块状态提前撤标。
+        DropMarker marker = findMarkerByEntity(entityId);
+        if (marker != null) {
+            marker.boxPos = target;
+            marker.x = target.getX() + 0.5;
+            marker.z = target.getZ() + 0.5;
+        } else {
+            // 服务端重启后台账丢失（下落实体随存档恢复、标记表是内存态）：按落地位置补登记。
+            addMarker(world, entityId, target.getX() + 0.5, target.getZ() + 0.5, target);
+        }
     }
 
     /** 触地格上方必须是空气 / 草丛（潜影盒放得下）。 */
@@ -532,6 +665,9 @@ public final class AirdropManager {
             // [BR-LOOT-SHUFFLE] 复制后洗牌，直接取前 groups 个物资组；同一个空投箱绝不重复抽组。
             List<List<ItemStack>> shuffled = new ArrayList<>(pool);
             Collections.shuffle(shuffled, RANDOM);
+            if (state != null && state.map.enableFrozenMode) {
+                LootSpawner.addToContainer(box, new ItemStack(com.paimeng.battleroyale.item.ModItems.WARM_PAD));
+            }
             for (int i = 0; i < groups; i++) {
                 for (ItemStack item : shuffled.get(i)) {
                     // [BR-LOOT-BULLET-FIX] 复用统一容器加入逻辑，自动合并并按动态上限拆分槽位。
@@ -603,9 +739,94 @@ public final class AirdropManager {
         }
     }
 
+    // ==================================================================
+    // [BR-AIRDROP-MARK] 落点标记台账（广播 / 撤标 / 到期回收）
+    // ==================================================================
+
+    /** 登记一条落点标记并广播给维度内全部玩家；{@code boxPos} 为 null 表示还在下落。 */
+    private void addMarker(ServerLevel world, UUID entityId, double x, double z, BlockPos boxPos) {
+        if (world == null) {
+            return;
+        }
+        DropMarker marker = new DropMarker(nextMarkerId++, world.dimension(), entityId, x, z);
+        marker.boxPos = boxPos;
+        markers.put(marker.id, marker);
+        AirdropSync.broadcastAdd(world, marker.id, x, z);
+        BattleRoyaleMod.LOGGER.info("[BR-AIRDROP] 落点标记 {} 已广播：({}, {})", marker.id, (int) x, (int) z);
+    }
+
+    /** 按下落实体 UUID 找标记（落地钉格用）。 */
+    private DropMarker findMarkerByEntity(UUID entityId) {
+        if (entityId == null) {
+            return null;
+        }
+        for (DropMarker marker : markers.values()) {
+            if (entityId.equals(marker.entityId)) {
+                return marker;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * [BR-AIRDROP-MARK] 标记台账的每 tick 回收（只做服务端垃圾回收与提前撤标，
+     * 60 秒自毁由客户端 {@code ClientAirdropState} 凭收包 tick 本地判定，无需回包）：
+     * <ul>
+     *   <li>超过 60 秒：客户端必然已自行过期，静默摘除台账，不发撤标包；</li>
+     *   <li>已落地且潜影盒方块没了（被玩家整箱收走 / 破坏）：广播撤标；</li>
+     *   <li>还在下落但实体失踪（坠虚空等异常路径）：同样广播撤标，不留孤点；</li>
+     *   <li>维度被卸载：本地摘除即可（该维度玩家已不在场）。</li>
+     * </ul>
+     */
+    private void tickMarkers(MinecraftServer server) {
+        if (markers.isEmpty()) {
+            return;
+        }
+        java.util.Iterator<DropMarker> it = markers.values().iterator();
+        while (it.hasNext()) {
+            DropMarker marker = it.next();
+            marker.ageTicks++;
+            ServerLevel world = server == null ? null : server.getLevel(marker.dimension);
+            if (world == null) {
+                it.remove();
+                continue;
+            }
+            if (marker.ageTicks >= MARKER_TTL_TICKS) {
+                it.remove();
+                continue;
+            }
+            if (marker.boxPos != null) {
+                // 区块未加载时不检查方块（getChunkState 会强制加载区块）：60 秒 TTL 兜底。
+                ChunkPos boxChunk = new ChunkPos(marker.boxPos);
+                if (!world.getChunkSource().hasChunk(boxChunk.x, boxChunk.z)) {
+                    continue;
+                }
+                if (!world.getBlockState(marker.boxPos).is(Blocks.RED_SHULKER_BOX)) {
+                    // 箱子被舔光后整箱拿走 / 被破坏：标记提前消失。
+                    AirdropSync.broadcastRemove(world, marker.id);
+                    it.remove();
+                    BattleRoyaleMod.LOGGER.info("[BR-AIRDROP] 落点标记 {}：空投箱已消失，提前撤标", marker.id);
+                }
+            } else {
+                // 区块还没加载（落点周围暂时没人）：实体不在场不等于失踪，等它加载再说；
+                // 最坏情况由客户端 60 秒自毁兜底。
+                ChunkPos fallChunk = new ChunkPos(Mth.floor(marker.x) >> 4, Mth.floor(marker.z) >> 4);
+                if (!world.getChunkSource().hasChunk(fallChunk.x, fallChunk.z)) {
+                    continue;
+                }
+                Entity entity = marker.entityId == null ? null : world.getEntity(marker.entityId);
+                if (entity == null || entity.isRemoved()) {
+                    // 下落途中失踪（坠虚空等）且没走到 land()：撤标，绝不留永久孤点。
+                    AirdropSync.broadcastRemove(world, marker.id);
+                    it.remove();
+                }
+            }
+        }
+    }
+
     private static boolean hasMatchPlayer(ServerLevel world) {
         for (ServerPlayer player : world.getPlayers(p -> true)) {
-            if (GameManager.INSTANCE.isJoined(player.getGameProfile().getName())) {
+            if (GameManager.current().isJoined(player.getGameProfile().getName())) {
                 return true;
             }
         }
@@ -636,18 +857,23 @@ public final class AirdropManager {
     private static final class Plane {
         final FlightManager.RouteLine route;
         final long startTick;
-        /** 飞机从 A 端出发后到达白圈圆心投影点所需的距离。 */
+        /** 随机空投落点，飞机经过该点正上方时投放。 */
+        final double dropX;
+        final double dropZ;
+        /** 飞机从 A 端出发后到达随机落点投影点所需的距离。 */
         final double dropDistance;
         int ticks;
         boolean dropped;
         boolean endedSyncSent;
         boolean closed;
 
-        Plane(FlightManager.RouteLine route, long startTick, double centerX, double centerZ) {
+        Plane(FlightManager.RouteLine route, long startTick, double dropX, double dropZ) {
             this.route = route;
             this.startTick = startTick;
-            // 航线以白圈圆心为中点，投影距离就是半条航线长度；数值夹回航线范围防异常。
-            double projection = (centerX - route.ax) * route.dirX + (centerZ - route.az) * route.dirZ;
+            this.dropX = dropX;
+            this.dropZ = dropZ;
+            // 落点位于航线中点，投影距离保持夹取以防浮点误差。
+            double projection = (dropX - route.ax) * route.dirX + (dropZ - route.az) * route.dirZ;
             this.dropDistance = Mth.clamp(projection, 0.0, route.length);
         }
     }
@@ -683,6 +909,32 @@ public final class AirdropManager {
         Beam(ResourceKey<Level> dimension, BlockPos pos) {
             this.dimension = dimension;
             this.pos = pos;
+        }
+    }
+
+    /**
+     * [BR-AIRDROP-MARK] 一条地图落点标记的台账（只在服务端主线程访问）。
+     * 投放瞬间登记精确 X/Z（下落实体纯垂直下落，落点横向坐标全程不变）；
+     * 落地后 {@code boxPos} 钉到潜影盒实际格，供「箱子没了就提前撤标」检查。
+     */
+    private static final class DropMarker {
+        final int id;
+        final ResourceKey<Level> dimension;
+        /** 对应的下落实体 UUID；兜底直接放箱（无实体）时为 null。 */
+        final UUID entityId;
+        /** 标记世界坐标：投放时 = 航线落点，落地后 = 潜影盒中心。 */
+        double x;
+        double z;
+        /** 已落地的潜影盒坐标；null = 还在下落。 */
+        BlockPos boxPos;
+        int ageTicks;
+
+        DropMarker(int id, ResourceKey<Level> dimension, UUID entityId, double x, double z) {
+            this.id = id;
+            this.dimension = dimension;
+            this.entityId = entityId;
+            this.x = x;
+            this.z = z;
         }
     }
 }

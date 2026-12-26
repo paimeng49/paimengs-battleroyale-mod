@@ -35,7 +35,8 @@ public final class TeamChat {
         ServerPlayNetworking.registerGlobalReceiver(CHANNEL_ID,
                 (server, player, handler, buf, responseSender) -> {
                     try {
-                        onQuickChat(player, buf);
+                        String text=buf.readUtf(MAX_TEXT_LENGTH);
+                        server.execute(() -> com.paimeng.battleroyale.match.RoomManager.run(player, () -> sendPresetMessage(player,text)));
                     } catch (RuntimeException e) {
                         BattleRoyaleMod.LOGGER.warn("[{}] 快捷消息包解析失败: {}", BattleRoyaleMod.MOD_ID, e.toString());
                     }

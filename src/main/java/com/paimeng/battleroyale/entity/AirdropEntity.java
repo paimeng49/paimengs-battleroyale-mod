@@ -48,7 +48,7 @@ public final class AirdropEntity extends Entity {
             BlockPos below = BlockPos.containing(getX(), getY() - 0.15D, getZ());
             BlockState state = level().getBlockState(below);
             if (!state.isAir() && state.isSolid()) {
-                AirdropManager.INSTANCE.land((ServerLevel) level(), blockPosition(), getUUID());
+                AirdropManager.current().land((ServerLevel) level(), blockPosition(), getUUID());
             }
         }
     }

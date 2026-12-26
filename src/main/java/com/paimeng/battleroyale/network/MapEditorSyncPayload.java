@@ -129,8 +129,21 @@ public record MapEditorSyncPayload(GameMap map) {
         buf.writeInt(map.spawnMaxZ);
         buf.writeBoolean(map.spawnAreaSet);
         // [BR-MATCHTEAM] 队伍上限随地图数据走，详情面板才能显示 / 编辑 maxTeams、maxTeamSize。
+        buf.writeInt(map.runningRooms);
         buf.writeInt(map.maxTeams);
         buf.writeInt(map.maxTeamSize);
+        // [BR-WARMUP-CFG] 热身倒计时秒数与开局人数门槛随地图数据走（详情面板显示 / 编辑）。
+        buf.writeInt(map.warmupSeconds);
+        buf.writeInt(map.requiredPlayersToStart);
+        // [BR-REDZONE 模块一] 轰炸区半径与触发间隔随地图数据走（详情面板显示 / 编辑）。
+        buf.writeInt(map.maxBotFill);
+        buf.writeBoolean(map.enableFrozenMode);
+        buf.writeInt(map.blizzardCount);
+        buf.writeInt(map.blizzardDurationSeconds);
+        buf.writeInt(map.clearWeatherDurationSeconds);
+        buf.writeInt(map.botWaveIntervalSeconds); // [BR-BOT-WAVE] 人机补刷间隔（秒）
+        buf.writeInt(map.redZoneRadius);
+        buf.writeInt(map.redZoneIntervalSeconds);
         // r109（模块一）：毒圈阶段配置随地图数据走，GUI 详情面板才能显示 / 编辑。
         buf.writeBoolean(map.zoneCenterSet);
         writeZonePhases(buf, map.zonePhases);
@@ -148,6 +161,75 @@ public record MapEditorSyncPayload(GameMap map) {
         }
         buf.writeBoolean(detailUpdate);
         buf.writeBoolean(lootListComplete);
+        writeMode(buf, map);
+        writeTdmSettings(buf, map);
+        writeAssaultSettings(buf, map);
+    }
+
+    static void writeAssaultSettings(FriendlyByteBuf buf, GameMap map) {
+        buf.writeBoolean(map.defenderRespawn);
+        buf.writeBoolean(map.assaultAttackersNpcOnly);
+        buf.writeVarInt(map.assaultRespawnDelay);
+        buf.writeUtf(clipForWire(map.assaultAttackerLoadout, GameMap.MAX_ASSAULT_LOADOUT), GameMap.MAX_ASSAULT_LOADOUT);
+        buf.writeUtf(clipForWire(map.assaultDefenderLoadout, GameMap.MAX_ASSAULT_LOADOUT), GameMap.MAX_ASSAULT_LOADOUT);
+        writeObjective(buf, map.assaultObjective);
+    }
+
+    static void readAssaultSettings(FriendlyByteBuf buf, GameMap map) {
+        map.defenderRespawn = buf.readBoolean();
+        map.assaultAttackersNpcOnly = buf.readBoolean();
+        map.assaultRespawnDelay = buf.readVarInt();
+        map.assaultAttackerLoadout = buf.readUtf(GameMap.MAX_ASSAULT_LOADOUT);
+        map.assaultDefenderLoadout = buf.readUtf(GameMap.MAX_ASSAULT_LOADOUT);
+        map.assaultObjective = readObjective(buf);
+        map.copyMode(map);
+    }
+
+    public static void writeObjective(FriendlyByteBuf buf, GameMap.ObjectiveArea area) {
+        buf.writeBoolean(area != null && area.valid());
+        if (area == null || !area.valid()) return;
+        buf.writeInt(area.minX()).writeInt(area.minY()).writeInt(area.minZ());
+        buf.writeInt(area.maxX()).writeInt(area.maxY()).writeInt(area.maxZ());
+    }
+
+    public static GameMap.ObjectiveArea readObjective(FriendlyByteBuf buf) {
+        if (!buf.readBoolean()) return null;
+        var area = new GameMap.ObjectiveArea(buf.readInt(), buf.readInt(), buf.readInt(), buf.readInt(), buf.readInt(), buf.readInt());
+        return area.valid() ? area : null;
+    }
+
+    static void writeTdmSettings(FriendlyByteBuf buf, GameMap map) {
+        buf.writeVarInt(map.getTdmTeamSize());
+        buf.writeVarInt(map.getTdmBotFill());
+        buf.writeVarInt(map.tdmRequiredPlayers);
+        buf.writeVarInt(map.redSpawnPoints == null || map.redSpawnPoints.isEmpty() ? map.syncedRedSpawns : map.redSpawnPoints.size());
+        buf.writeVarInt(map.blueSpawnPoints == null || map.blueSpawnPoints.isEmpty() ? map.syncedBlueSpawns : map.blueSpawnPoints.size());
+        buf.writeVarInt(map.shopPoints == null || map.shopPoints.isEmpty() ? map.syncedShops : map.shopPoints.size());
+    }
+
+    static void readTdmSettings(FriendlyByteBuf buf, GameMap map) {
+        map.tdmTeamSize = buf.readVarInt();
+        map.tdmBotFill = buf.readVarInt();
+        map.tdmRequiredPlayers = buf.readVarInt();
+        map.syncedRedSpawns = Math.max(0, Math.min(GameMap.MAX_TEAM_SPAWNS, buf.readVarInt()));
+        map.syncedBlueSpawns = Math.max(0, Math.min(GameMap.MAX_TEAM_SPAWNS, buf.readVarInt()));
+        map.syncedShops = Math.max(0, Math.min(GameMap.MAX_SHOP_POINTS, buf.readVarInt()));
+        map.copyMode(map);
+    }
+
+    static void writeMode(FriendlyByteBuf buf, GameMap map) {
+        buf.writeUtf(clipForWire(map.effectiveModeId(), 64), 64);
+        buf.writeVarInt(map.tdmKillTarget);
+        buf.writeVarInt(map.tdmRespawnDelay);
+        buf.writeUtf(clipForWire(map.tdmTerminalPool, GameMap.MAX_TDM_POOL_LENGTH), GameMap.MAX_TDM_POOL_LENGTH);
+    }
+
+    static void readMode(FriendlyByteBuf buf, GameMap map) {
+        map.modeId = buf.readUtf(64);
+        map.tdmKillTarget = buf.readVarInt();
+        map.tdmRespawnDelay = buf.readVarInt();
+        map.tdmTerminalPool = buf.readUtf(GameMap.MAX_TDM_POOL_LENGTH);
+        map.copyMode(map);
     }
 
     /** 毒圈阶段列表写入（最多 {@value ZonePhaseConfig#MAX_PHASES} 条，越界截断防刷包）。 */
@@ -189,10 +271,12 @@ public record MapEditorSyncPayload(GameMap map) {
         public final GameMap map;
         public final boolean detailUpdate;
         public final boolean lootListComplete;
-        Decoded(GameMap map, boolean detailUpdate, boolean lootListComplete) {
+        public final boolean hasMode;
+        Decoded(GameMap map, boolean detailUpdate, boolean lootListComplete, boolean hasMode) {
             this.map = map;
             this.detailUpdate = detailUpdate;
             this.lootListComplete = lootListComplete;
+            this.hasMode = hasMode;
         }
     }
 
@@ -233,8 +317,24 @@ public record MapEditorSyncPayload(GameMap map) {
         map.spawnMaxZ = buf.readInt();
         map.spawnAreaSet = buf.readBoolean();
         // [BR-MATCHTEAM] 与 write 严格同序：先读 maxTeams / maxTeamSize，再过治理闸。
+        map.maxRooms = Math.min(8, Math.max(1, map.maxRooms));
+        map.runningRooms = buf.readInt();
         map.maxTeams = buf.readInt();
         map.maxTeamSize = buf.readInt();
+        // [BR-WARMUP-CFG] 与 write 严格同序：热身秒数与开局人数门槛一起读完再统一治理
+        // （requiredPlayersToStart 的钳制上限依赖治理后的 maxTeams × maxTeamSize）。
+        map.warmupSeconds = buf.readInt();
+        map.requiredPlayersToStart = buf.readInt();
+        // [BR-REDZONE 模块一] 与 write 严格同序：轰炸区两个字段随同一道治理闸。
+        map.maxBotFill = Math.max(0, Math.min(100, buf.readInt()));
+        map.enableFrozenMode = buf.readBoolean();
+        map.modeId = map.enableFrozenMode ? "frozen" : "classic";
+        map.blizzardCount = buf.readInt();
+        map.blizzardDurationSeconds = buf.readInt();
+        map.clearWeatherDurationSeconds = buf.readInt();
+        map.botWaveIntervalSeconds = buf.readInt(); // [BR-BOT-WAVE] 与 write 严格同序
+        map.redZoneRadius = buf.readInt();
+        map.redZoneIntervalSeconds = buf.readInt();
         map.normalizeMatchLimits();
         map.zoneCenterSet = buf.readBoolean();
         map.zonePhases = readZonePhases(buf);
@@ -255,7 +355,11 @@ public record MapEditorSyncPayload(GameMap map) {
         map.normalizeLootConfiguration();
         boolean detailUpdate = buf.readBoolean();
         boolean lootComplete = buf.readBoolean();
-        return new Decoded(map, detailUpdate, lootComplete);
+        boolean hasMode = buf.isReadable();
+        if (hasMode) readMode(buf, map);
+        if (buf.isReadable()) readTdmSettings(buf, map);
+        if (buf.isReadable()) readAssaultSettings(buf, map);
+        return new Decoded(map, detailUpdate, lootComplete, hasMode);
     }
 
     public static void writeArchives(FriendlyByteBuf buf, List<ArchiveEntry> entries) {

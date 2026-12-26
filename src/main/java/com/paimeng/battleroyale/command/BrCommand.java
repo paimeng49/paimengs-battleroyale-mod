@@ -1,4 +1,5 @@
 package com.paimeng.battleroyale.command;
+import com.paimeng.battleroyale.match.RoomManager;
 
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
@@ -7,6 +8,7 @@ import com.mojang.brigadier.builder.RequiredArgumentBuilder;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import com.paimeng.battleroyale.BattleRoyaleMod;
 import com.paimeng.battleroyale.config.GameModeStore;
+import com.paimeng.battleroyale.entity.BattleRoyaleBot;
 import com.paimeng.battleroyale.game.DownedManager;
 import com.paimeng.battleroyale.game.GameManager;
 import com.paimeng.battleroyale.game.GamePhase;
@@ -50,12 +52,21 @@ import java.util.List;
 import java.util.UUID;
 
 /**
- * /paimengmods br join | leave | stop | team ... 指令。
- *（开局不再由玩家侧 br start 触发：br join 进入等待后自动倒计时，
- * 管理员可用 /paimengmods manager start 强制开始。）
+ * /paimengmods 指令树的注册与实现，分区原则（一局到底）：
+ * <ul>
+ *   <li>{@code /paimengmods br ...} —— <b>正常玩家指令</b>（无需 OP）：
+ *       join / leave / team（大厅组队）。
+ *       开局不由玩家侧触发：br join 进入等待后自动倒计时；</li>
+ *   <li>{@code /paimengmods manager ...} —— <b>管理员指令</b>（OP2）：
+ *       地图编辑（gui / enter / leave / add_map / select / loot / spawn / map preview）、
+ *       对局控制（start / stop）、游戏维度管理（game enter / leave / rebuild）、
+ *       工具发放（loot_tool / chest_tool）与调试（debug）。</li>
+ * </ul>
+ * 历史上挂在 br 下的 stop / loot_tool / chest_tool / debug（都要 OP2，属管理员功能）
+ * 已整体迁到 manager；{@code manager game spawn set|get} 与 {@code manager spawn set|get}
+ * 功能重复，已删除前者、只保留后者。
  *
- * <p>本类负责 {@code /paimengmods} 根指令下的 <b>br</b>（大逃杀 + 队伍）指令，
- * 并在服务端一次性挂载，避免客户端命令树合并冲突。
+ * <p>本类在服务端一次性挂载整棵指令树，避免客户端命令树合并冲突。
  *
  * <p>本类只负责“校验 + 给指令执行者回话”，真正的状态变更全部委托给
  * {@link GameManager} / {@link TeamManager}——
@@ -74,69 +85,94 @@ public final class BrCommand {
     private BrCommand() {
     }
 
+    @FunctionalInterface
+    private interface ScopedCommand { int run() throws com.mojang.brigadier.exceptions.CommandSyntaxException; }
+    private static int inRoom(ServerPlayer player, ScopedCommand command) throws com.mojang.brigadier.exceptions.CommandSyntaxException {
+        try (var scope=RoomManager.enter(player)) { return command.run(); }
+    }
+
+    private static int listModepacks(CommandSourceStack source) {
+        var packs = com.paimeng.battleroyale.game.mode.ModepackManager.all();
+        source.sendSuccess(() -> net.minecraft.network.chat.Component.literal("已加载模式包：" + packs.size()), false);
+        for (var pack : packs) {
+            source.sendSuccess(() -> net.minecraft.network.chat.Component.literal(pack.id() + " · " + pack.name()), false);
+        }
+        return packs.size();
+    }
+
+    private static int reloadModepacks(CommandSourceStack source) {
+        com.paimeng.battleroyale.game.mode.ModepackManager.load();
+        source.sendSuccess(() -> net.minecraft.network.chat.Component.literal("已重新扫描模式包；请重新打开地图编辑器，已开房间保留原配置。"), false);
+        return listModepacks(source);
+    }
+
+    private static int assaultSide(com.mojang.brigadier.context.CommandContext<CommandSourceStack> ctx, int side)
+            throws com.mojang.brigadier.exceptions.CommandSyntaxException {
+        var player = ctx.getSource().getPlayer();
+        String ballot = StringArgumentType.getString(ctx, "ballot");
+        return player == null ? 0 : inRoom(player, () -> com.paimeng.battleroyale.game.mode.AssaultMode.choose(player, side, ballot));
+    }
+
     public static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
         dispatcher.register(Commands.literal(CommandRoots.ROOT)
+                .executes(ctx -> rootHelp(ctx.getSource()))
+                // br 分区：纯玩家指令（无需 OP）——排队进图 / 退队 / 大厅组队。
                 .then(Commands.literal(CommandRoots.BR)
+                        .executes(ctx -> brHelp(ctx.getSource()))
+                        .then(Commands.literal("rooms").executes(ctx -> rooms(ctx.getSource())))
+                        .then(Commands.literal("assaultside")
+                                .then(Commands.literal("red").then(Commands.argument("ballot", StringArgumentType.word())
+                                        .executes(ctx -> assaultSide(ctx, 1))))
+                                .then(Commands.literal("blue").then(Commands.argument("ballot", StringArgumentType.word())
+                                        .executes(ctx -> assaultSide(ctx, 2)))))
+                        .then(Commands.literal("modepack")
+                                .then(Commands.literal("list").executes(ctx -> listModepacks(ctx.getSource())))
+                                .then(Commands.literal("reload").requires(src -> src.hasPermission(REQUIRED_OP_LEVEL))
+                                        .executes(ctx -> reloadModepacks(ctx.getSource()))))
                         .then(Commands.literal("join")
-                                .executes(ctx -> join(ctx.getSource()))
+                                .executes(ctx -> inRoom(ctx.getSource().getPlayer(), () -> join(ctx.getSource())))
                                 .then(Commands.argument("mapId", StringArgumentType.word())
-                                        .executes(ctx -> joinMap(ctx.getSource(),
-                                                StringArgumentType.getString(ctx, "mapId")))))
+                                        .executes(ctx -> inRoom(ctx.getSource().getPlayer(), () -> joinMap(ctx.getSource(),
+                                                StringArgumentType.getString(ctx, "mapId"))))))
                         .then(Commands.literal("leave")
-                                .executes(ctx -> leave(ctx.getSource())))
-                        .then(Commands.literal("stop")
-                                .requires(src -> src.hasPermission(REQUIRED_OP_LEVEL))
-                                .executes(ctx -> stop(ctx.getSource())))
-                        .then(Commands.literal("loot_tool")
-                                 .requires(src -> src.hasPermission(REQUIRED_OP_LEVEL))
-                                 .executes(ctx -> lootTool(ctx.getSource())))
-                        .then(Commands.literal("chest_tool")
-                                 .requires(src -> src.hasPermission(REQUIRED_OP_LEVEL))
-                                 .executes(ctx -> chestTool(ctx.getSource())))
-                         .then(Commands.literal("debug")
-                                .requires(src -> src.hasPermission(REQUIRED_OP_LEVEL))
-                                .then(Commands.literal("loot")
-                                        .executes(ctx -> debugLoot(ctx.getSource())))
-                                 .then(Commands.literal("tploot")
-                                         .executes(ctx -> debugTeleportLoot(ctx.getSource())))
-                                 .then(Commands.literal("win")
-                                         .executes(ctx -> debugWin(ctx.getSource()))))
+                                .executes(ctx -> inRoom(ctx.getSource().getPlayer(), () -> leave(ctx.getSource()))))
                         .then(Commands.literal("team")
                                 .then(Commands.literal("create")
-                                        .executes(ctx -> teamCreate(ctx.getSource())))
+                                        .executes(ctx -> inRoom(ctx.getSource().getPlayer(), () -> teamCreate(ctx.getSource()))))
                                 .then(Commands.literal("invite")
                                         .then(Commands.argument("player", EntityArgument.player())
-                                                .executes(ctx -> teamInvite(ctx.getSource(),
-                                                        EntityArgument.getPlayer(ctx, "player")))))
+                                                .executes(ctx -> inRoom(ctx.getSource().getPlayer(), () -> teamInvite(ctx.getSource(),
+                                                        EntityArgument.getPlayer(ctx, "player"))))))
                                 .then(Commands.literal("accept")
-                                        .executes(ctx -> teamAccept(ctx.getSource())))
+                                        .executes(ctx -> inRoom(ctx.getSource().getPlayer(), () -> teamAccept(ctx.getSource()))))
                                 .then(Commands.literal("deny")
-                                        .executes(ctx -> teamDeny(ctx.getSource())))
+                                        .executes(ctx -> inRoom(ctx.getSource().getPlayer(), () -> teamDeny(ctx.getSource()))))
                                 .then(Commands.literal("hh")
                                         .then(Commands.argument("message", StringArgumentType.greedyString())
-                                                .executes(ctx -> teamRecruit(ctx.getSource(),
-                                                        StringArgumentType.getString(ctx, "message")))))
+                                                .executes(ctx -> inRoom(ctx.getSource().getPlayer(), () -> teamRecruit(ctx.getSource(),
+                                                        StringArgumentType.getString(ctx, "message"))))))
                                  .then(Commands.literal("join")
                                          .then(Commands.argument("teamId", StringArgumentType.word())
-                                                 .executes(ctx -> teamJoin(ctx.getSource(), StringArgumentType.getString(ctx, "teamId")))))
+                                                 .executes(ctx -> inRoom(ctx.getSource().getPlayer(), () -> teamJoin(ctx.getSource(), StringArgumentType.getString(ctx, "teamId"))))))
                                  .then(Commands.literal("approve")
                                          .then(Commands.argument("player", StringArgumentType.word())
-                                                 .executes(ctx -> teamApprove(ctx.getSource(), StringArgumentType.getString(ctx, "player")))))
+                                                 .executes(ctx -> inRoom(ctx.getSource().getPlayer(), () -> teamApprove(ctx.getSource(), StringArgumentType.getString(ctx, "player"))))))
                                  .then(Commands.literal("reject")
                                          .then(Commands.argument("player", StringArgumentType.word())
-                                                 .executes(ctx -> teamReject(ctx.getSource(), StringArgumentType.getString(ctx, "player")))))
+                                                 .executes(ctx -> inRoom(ctx.getSource().getPlayer(), () -> teamReject(ctx.getSource(), StringArgumentType.getString(ctx, "player"))))))
                                  .then(Commands.literal("kick")
                                          .then(Commands.argument("player", EntityArgument.player())
-                                                 .executes(ctx -> teamKick(ctx.getSource(), EntityArgument.getPlayer(ctx, "player")))))
+                                                 .executes(ctx -> inRoom(ctx.getSource().getPlayer(), () -> teamKick(ctx.getSource(), EntityArgument.getPlayer(ctx, "player"))))))
                                  .then(Commands.literal("transfer")
                                          .then(Commands.argument("player", EntityArgument.player())
-                                                 .executes(ctx -> teamTransfer(ctx.getSource(),
-                                                         EntityArgument.getPlayer(ctx, "player")))))
+                                                 .executes(ctx -> inRoom(ctx.getSource().getPlayer(), () -> teamTransfer(ctx.getSource(),
+                                                         EntityArgument.getPlayer(ctx, "player"))))))
                                 .then(Commands.literal("leave")
-                                        .executes(ctx -> teamLeave(ctx.getSource())))
+                                        .executes(ctx -> inRoom(ctx.getSource().getPlayer(), () -> teamLeave(ctx.getSource()))))
                                 .then(Commands.literal("list")
-                                         .executes(ctx -> teamList(ctx.getSource())))))
-                .then(Commands.literal("manager")
+                                         .executes(ctx -> inRoom(ctx.getSource().getPlayer(), () -> teamList(ctx.getSource()))))))
+                // manager 分区：全部管理员指令（OP2），整枝统一带权限闸。
+                .then(Commands.literal(CommandRoots.MANAGER)
                         .requires(src -> src.hasPermission(REQUIRED_OP_LEVEL))
                         .executes(ctx -> managerHelp(ctx.getSource()))
                         .then(Commands.literal("gui")
@@ -144,7 +180,15 @@ public final class BrCommand {
                                 .executes(ctx -> openMapEditor(ctx.getSource())))
                         .then(Commands.literal("start")
                                 .requires(src -> src.hasPermission(REQUIRED_OP_LEVEL))
-                                .executes(ctx -> managerStart(ctx.getSource())))
+                                .executes(ctx -> manage(ctx.getSource(),null,true))
+                                .then(Commands.argument("roomId", StringArgumentType.word())
+                                        .executes(ctx -> manage(ctx.getSource(),StringArgumentType.getString(ctx,"roomId"),true))))
+                        .then(Commands.literal("stopall").executes(ctx -> stopAll(ctx.getSource())))
+                        .then(Commands.literal("stop")
+                                .requires(src -> src.hasPermission(REQUIRED_OP_LEVEL))
+                                .executes(ctx -> manage(ctx.getSource(),null,false))
+                                .then(Commands.argument("roomId", StringArgumentType.word())
+                                        .executes(ctx -> manage(ctx.getSource(),StringArgumentType.getString(ctx,"roomId"),false))))
                         .then(Commands.literal("enter")
                                 .requires(src -> src.hasPermission(REQUIRED_OP_LEVEL))
                                 .then(Commands.argument("archiveName", StringArgumentType.word())
@@ -174,6 +218,13 @@ public final class BrCommand {
                                         .then(Commands.argument("name", StringArgumentType.greedyString())
                                                 .executes(ctx -> lootAdd(ctx.getSource(),
                                                         StringArgumentType.getString(ctx, "name"))))))
+                        // 原 br 分区里的两个管理员工具指令迁到这里（名字不变，只换分支）。
+                        .then(Commands.literal("loot_tool")
+                                .requires(src -> src.hasPermission(REQUIRED_OP_LEVEL))
+                                .executes(ctx -> lootTool(ctx.getSource())))
+                        .then(Commands.literal("chest_tool")
+                                .requires(src -> src.hasPermission(REQUIRED_OP_LEVEL))
+                                .executes(ctx -> chestTool(ctx.getSource())))
                         .then(Commands.literal("spawn")
                                 .requires(src -> src.hasPermission(REQUIRED_OP_LEVEL))
                                 .executes(ctx -> spawnHelp(ctx.getSource()))
@@ -190,11 +241,6 @@ public final class BrCommand {
                                                         StringArgumentType.getString(ctx, "mapId")))))
                                 .then(Commands.literal("leave")
                                         .executes(ctx -> gameLeave(ctx.getSource())))
-                                .then(Commands.literal("spawn")
-                                        .then(Commands.literal("set")
-                                                .executes(ctx -> gameSpawnSet(ctx.getSource())))
-                                        .then(Commands.literal("get")
-                                                .executes(ctx -> gameSpawnGet(ctx.getSource()))))
                                 .then(Commands.literal("rebuild")
                                         .then(mapIdArgument()
                                                 .executes(ctx -> gameRebuild(ctx.getSource(),
@@ -216,11 +262,40 @@ public final class BrCommand {
                                                                 .executes(ctx -> managerMapPreview(ctx.getSource(),
                                                                         StringArgumentType.getString(ctx, "mapId"),
                                                                         IntegerArgumentType.getInteger(ctx, "batchSize"),
-                                                                        IntegerArgumentType.getInteger(ctx, "memoryLimit")))))))))
+                                                                        IntegerArgumentType.getInteger(ctx, "memoryLimit"))))))))
+                        // 原 br 分区里的调试指令整枝迁到这里（名字不变，只换分支）。
+                        .then(Commands.literal("debug")
+                                .requires(src -> src.hasPermission(REQUIRED_OP_LEVEL))
+                                .then(Commands.literal("loot")
+                                        .executes(ctx -> inRoom(ctx.getSource().getPlayer(), () -> debugLoot(ctx.getSource()))))
+                                .then(Commands.literal("tploot")
+                                        .executes(ctx -> inRoom(ctx.getSource().getPlayer(), () -> debugTeleportLoot(ctx.getSource()))))
+                                .then(Commands.literal("bot")
+                                        .executes(ctx -> inRoom(ctx.getSource().getPlayer(), () -> debugTeleportBot(ctx.getSource()))))
+                                .then(Commands.literal("win")
+                                        .executes(ctx -> inRoom(ctx.getSource().getPlayer(), () -> debugWin(ctx.getSource()))))))
                 );
     }
 
     // ------------------------------------------------------------------
+
+    /** /paimengmods：直接执行时给出分区导览（br=玩家，manager=管理员）。 */
+    private static int rootHelp(CommandSourceStack source) {
+        source.sendSuccess(() -> BrText.of("【大逃杀】指令分区："), false);
+        source.sendSuccess(() -> BrText.of("  br —— 玩家指令（排队 / 组队），详见 /paimengmods br"), false);
+        source.sendSuccess(() -> BrText.of("  manager —— 管理员指令（需 OP2），详见 /paimengmods manager"), false);
+        return SUCCESS;
+    }
+
+    /** /paimengmods br：直接执行时列出玩家可用指令。 */
+    private static int brHelp(CommandSourceStack source) {
+        source.sendSuccess(() -> BrText.of("【大逃杀 · 玩家指令】"), false);
+        source.sendSuccess(() -> BrText.of("  rooms —— 查看各房间编号、阶段、人数及生成进度状态"), false);
+        source.sendSuccess(() -> BrText.of("  join —— 查看地图列表并加入等待（有大厅队时只有队长能选图）"), false);
+        source.sendSuccess(() -> BrText.of("  leave —— 退出等待；对局中途退出按阵亡结算"), false);
+        source.sendSuccess(() -> BrText.of("  team —— 大厅组队（create / invite / accept / deny / hh / join / approve / reject / kick / transfer / leave / list）"), false);
+        return SUCCESS;
+    }
 
     /**
      * /paimengmods br join（不带参数）：不再直接加入，
@@ -236,7 +311,7 @@ public final class BrCommand {
         if (isLobbyMemberWithoutLeaderRight(source, player)) {
             return FAILURE;
         }
-        if (!GameManager.INSTANCE.getPhase().allowsRosterChange()) {
+        if (!GameManager.current().getPhase().allowsRosterChange()) {
             source.sendFailure(BrText.of("对局已经开始或正在结算，不能加入。"));
             return FAILURE;
         }
@@ -262,7 +337,7 @@ public final class BrCommand {
         String displayName = map.displayName == null || map.displayName.isBlank() ? map.mapId : map.displayName;
         // [r149 DYNCAP 模块一] 上限 = maxTeams × maxTeamSize（动态派生，不再是写死的 100）。
         int max = map.getMaxPlayers();
-        int waiting = Math.min(MapQueue.INSTANCE.waitingCount(map.mapId), max);
+        int waiting = Math.min(RoomManager.waiting(map.mapId), max);
         MutableComponent line = BrText.mutable(">> " + displayName + "（" + waiting + "/" + max + " 人）")
                 .withStyle(ChatFormatting.GREEN);
         line.setStyle(line.getStyle()
@@ -300,118 +375,33 @@ public final class BrCommand {
         if (isLobbyMemberWithoutLeaderRight(source, player)) {
             return FAILURE;
         }
-        GameManager game = GameManager.INSTANCE;
-        if (game.getPhase() == GamePhase.RESETTING) {
-            source.sendFailure(BrText.of("服务器正在重置地图，请稍后。"));
-            return FAILURE;
-        }
-        if (!game.getPhase().allowsRosterChange()) {
-            source.sendFailure(BrText.of("对局已经开始或正在结算，不能加入。"));
-            return FAILURE;
-        }
-        GameMap map = MapManager.INSTANCE.getMap(mapId);
-        if (map == null) {
-            source.sendFailure(BrText.of("地图不存在"));
-            return FAILURE;
-        }
-        String displayName = map.displayName == null || map.displayName.isBlank() ? map.mapId : map.displayName;
-        Team team = TeamManager.INSTANCE.teamOf(player.getUUID());
-        if (team == null) {
-            // —— 无大厅队的散人：单人进入（原有行为不变）——
-            String error = enterWaiting(player, map);
-            if (error != null) {
-                source.sendFailure(BrText.of(error));
-                return FAILURE;
-            }
-            source.sendSuccess(() -> BrText.of("已加入 " + displayName + "，正在传送到出生岛；等待期间处于无敌状态，可自由行动"), false);
-            return SUCCESS;
-        }
-        // —— 走到这里必然是队长：带全队进图，按加入顺序遍历全部在线成员批量进场 ——
-        // （成员后上线/漏带的场景：队长再点一次同一地图，enterWaiting 对已在等待区的
-        // 成员幂等跳过传送，只对齐状态，晚进服的人会被这轮遍历拉进来。）
-        // [r149 DYNCAP 模块一] 整队容量预检：当前等待人数 + 即将新增占位人数 > 动态上限
-        // （maxTeams × maxTeamSize）时整队拒绝进入并提示换图——已在该图等位的成员不重复计数，
-        // 队长重跑带队不会被自己家的老名额挡路。
-        int incoming = 0;
-        for (Team.Entry entry : team.membersInJoinOrder()) {
-            ServerPlayer member = source.getServer().getPlayerList().getPlayer(entry.playerId());
-            if (member != null && !map.mapId.equals(MapQueue.INSTANCE.waitingMapOf(member.getUUID()))) {
-                incoming++;
-            }
-        }
-        String capacityError = MapQueue.INSTANCE.capacityError(map, incoming);
-        if (capacityError != null) {
-            source.sendFailure(BrText.of(capacityError));
-            return FAILURE;
-        }
-        String leaderName = player.getGameProfile().getName();
-        int entered = 0;
-        List<String> offline = new ArrayList<>();
-        List<String> failed = new ArrayList<>();
-        for (Team.Entry entry : team.membersInJoinOrder()) {
-            ServerPlayer member = source.getServer().getPlayerList().getPlayer(entry.playerId());
-            if (member == null) {
-                offline.add(entry.name()); // 离线成员跳过：上线后大厅队还在，跟队长再进即可
-                continue;
-            }
-            String error = enterWaiting(member, map);
-            if (error != null) {
-                failed.add(entry.name() + "（" + error + "）");
-                member.displayClientMessage(BrText.of("随队长 " + leaderName + " 进图失败：" + error), false);
-                continue;
-            }
-            entered++;
-            if (!member.getUUID().equals(player.getUUID())) {
-                member.displayClientMessage(BrText.of("队长 " + leaderName + " 已选择 " + displayName
-                        + "，全队已带入出生岛等待；等待期间处于无敌状态，可自由行动"), false);
-            }
-        }
-        // 状态同步：全员进图后立刻向全队补发大厅队伍同步包（TeamSync 大厅快照），
-        // 左上角 HUD 立即显示队长与全部成员——哪怕他们刚从别的维度被拽过来。
-        TeamSync.syncTeam(team, source.getServer());
-        final int enteredFinal = entered;
-        source.sendSuccess(() -> BrText.of("[大逃杀] 队长带队进入 " + displayName + " 出生岛等待："
-                + enteredFinal + " 人已就位（含你）"
-                + (offline.isEmpty() ? "" : "；离线未带入：" + String.join("、", offline))
-                + (failed.isEmpty() ? "" : "；失败：" + String.join("、", failed))), false);
+        GameMap map=MapManager.INSTANCE.getMap(mapId);
+        String error=map==null ? "地图不存在" : RoomManager.join(player,map);
+        if(error!=null) { source.sendFailure(BrText.of(error)); return FAILURE; }
         return SUCCESS;
     }
 
-    /**
-     * [r143] 单人「进入该地图等待区」的完整流程（散人 / 队长带队两种路径共用同一套逻辑，
-     * 绝不分叉；[r144] 成员跟随后门已移除）：
-     * 写地图等待队列 → 进全局对局名单 → 传送出生岛（维度未生成时后台排队，
-     * 就绪自动传送）→ 登记无敌与等待状态 → 一次性推送该图物资点列表。
-     *
-     * <p>已在该图等待（重复执行 / 队长带队重跑）视为幂等：不重复占队列，
-     * 后续步骤照常重新对齐。传送失败则整体回滚（退队列 + 退名单），
-     * 返回错误文案；成功返回 null。
-     */
-    private static String enterWaiting(ServerPlayer player, GameMap map) {
-        UUID playerId = player.getUUID();
-        String name = player.getGameProfile().getName();
-        GameManager game = GameManager.INSTANCE;
-        String queueError = MapQueue.INSTANCE.join(playerId, map.mapId);
-        if (queueError != null && !"你已在该地图等待中".equals(queueError)) {
-            return queueError;
+    private static int rooms(CommandSourceStack source) {
+        var rooms=RoomManager.all();
+        if(rooms.isEmpty()) source.sendSuccess(()->BrText.of("当前没有房间，选择地图后自动创建。"),false);
+        for(var room:rooms) source.sendSuccess(()->BrText.of(room.summary()),false);
+        return SUCCESS;
+    }
+    private static int manage(CommandSourceStack source,String id,boolean start) {
+        var room=id==null ? RoomManager.at(source.getLevel().dimension()) : RoomManager.find(id);
+        if(room==null || room.state!=com.paimeng.battleroyale.match.MatchRoom.State.READY) {
+            source.sendFailure(BrText.of("请指定可操作的房间编号，使用 /paimengmods br rooms 查询。")); return FAILURE;
         }
-        // [r144] 幂等：已在该图等待区站稳（队列 + 热身无敌登记都在）的玩家
-        // （队长带队重跑/晚进服补带的场景）不重复传送，只补发一次物资点同步对齐状态。
-        if (queueError != null && WarmupManager.INSTANCE.isWaiting(playerId)) {
-            LootPointsSync.sendTo(player, map);
-            return null;
+        return RoomManager.with(room,()->start ? managerStart(source) : stop(source));
+    }
+    private static int stopAll(CommandSourceStack source) {
+        int count=0;
+        for(var room:RoomManager.all()) {
+            if(room.state==com.paimeng.battleroyale.match.MatchRoom.State.READY &&
+                    RoomManager.with(room,()->room.game().requestStop(source.getServer()))) count++;
         }
-        game.join(name);
-        String teleportError = GameWorldManager.enterAsWaitingPlayer(player, map.mapId);
-        if (teleportError != null) {
-            MapQueue.INSTANCE.leave(playerId);
-            game.leave(name);
-            return "传送到出生岛失败：" + teleportError;
-        }
-        // 等待状态：可自由行动但无敌（伤害在 mixin.LivingEntityMixin 里按无敌标记拒绝）。
-        WarmupManager.INSTANCE.join(player);
-        LootPointsSync.sendTo(player, map);
-        return null;
+        int stopped=count;
+        source.sendSuccess(()->BrText.of("已全局强停 "+stopped+" 个房间。"),false); return SUCCESS;
     }
 
     /**
@@ -444,10 +434,11 @@ public final class BrCommand {
         }
         UUID playerId = player.getUUID();
         String name = player.getGameProfile().getName();
-        GamePhase phase = GameManager.INSTANCE.getPhase();
-        boolean queued = MapQueue.INSTANCE.waitingMapOf(playerId) != null;
-        boolean waiting = WarmupManager.INSTANCE.isWaiting(playerId);
-        boolean joined = GameManager.INSTANCE.isJoined(name);
+        GamePhase phase = GameManager.current().getPhase();
+        if(RoomManager.cancelReservation(player)) return SUCCESS;
+        boolean queued = MapQueue.current().waitingMapOf(playerId) != null;
+        boolean waiting = WarmupManager.current().isWaiting(playerId);
+        boolean joined = GameManager.current().isJoined(name);
         boolean inMatch = phase == GamePhase.PREPARING
                 || phase == GamePhase.FLIGHT
                 || phase == GamePhase.RUNNING;
@@ -457,7 +448,7 @@ public final class BrCommand {
         }
         // [r-LEAVE] 旁观判定权威 = 本局淘汰名册（DownedManager 的瞬时标记在淘汰收尾
         // 会被清掉，旁观者此刻已不持有它；名册随本局走，disband 才清空）。
-        boolean alreadyEliminated = MatchTeamManager.INSTANCE.wasEliminatedThisMatch(playerId);
+        boolean alreadyEliminated = MatchTeamManager.current().wasEliminatedThisMatch(playerId);
         String resultText;
         if (inMatch && joined) {
             if (alreadyEliminated) {
@@ -465,22 +456,23 @@ public final class BrCommand {
                 resultText = "你已退出本局观战，正在返回大厅。";
             } else {
                 // —— 一、存活 / 倒地主动退出：先走完一整套"阵亡"结算，再传送 ——
-                DownedManager.INSTANCE.eliminateForDesert(player, true);
+                DownedManager.current().eliminateForDesert(player, true);
                 resultText = "你已主动退出对局，判定为阵亡。";
             }
             // 退出对局名单（存活人数与重连判定的权威依据）；大厅队伍编制保留。
-            GameManager.INSTANCE.leave(name);
+            GameManager.current().leave(name);
         } else {
             // —— 赛前等待：正常退出 ——
             // [BR-MATCHTEAM] 只退出排队与名单，大厅队伍原样保留（换图再排队不用重新组队）。
-            GameManager.INSTANCE.leave(name);
+            GameManager.current().leave(name);
             resultText = "你已退出比赛等待。";
         }
-        MapQueue.INSTANCE.leave(playerId);
+        RoomManager.forget(player);
+        MapQueue.current().leave(playerId);
         // 无敌标记与热身名单一起清除；顺带把击倒/淘汰残留也立清，避免带着 HUD 回大厅。
         // leave(player) 内部会做人数检查：退出后等待人数不足 minPlayersToStart 时立刻取消倒计时。
-        WarmupManager.INSTANCE.leave(player);
-        DownedManager.INSTANCE.clearPlayer(player);
+        WarmupManager.current().leave(player);
+        DownedManager.current().clearPlayer(player);
         // 取消仍在排队的"维度就绪后自动传送"，防止回大厅后又被拽回游戏维度。
         GameWorldManager.cancelPendingEnter(playerId);
         String teleportError = GameWorldManager.leave(player);
@@ -493,7 +485,7 @@ public final class BrCommand {
         return SUCCESS;
     }
 
-    /** /paimengmods br loot_tool：发放旧的区域地标工具（写 lootPoints，用于地图显示/航线）。 */
+    /** /paimengmods manager loot_tool：发放区域地标工具（写 lootPoints，用于地图显示/航线）。原 br 分区，已迁到 manager。 */
     private static int lootTool(CommandSourceStack source) {
         ServerPlayer player = asPlayer(source);
         if (player == null) {
@@ -507,7 +499,7 @@ public final class BrCommand {
         return SUCCESS;
     }
 
-    /** /paimengmods br chest_tool：发放物资箱生成工具（写 manualLootSpawns，开局强制出箱子）。 */
+    /** /paimengmods manager chest_tool：发放物资箱生成工具（写 manualLootSpawns，开局强制出箱子）。原 br 分区，已迁到 manager。 */
     private static int chestTool(CommandSourceStack source) {
         ServerPlayer player = asPlayer(source);
         if (player == null) {
@@ -521,7 +513,7 @@ public final class BrCommand {
         return SUCCESS;
     }
 
-    /** /paimengmods br debug loot：在准星方块上方或脚下强制生成普通物资箱。 */
+    /** /paimengmods manager debug loot：在准星方块上方或脚下强制生成普通物资箱。 */
     private static int debugLoot(CommandSourceStack source) {
         ServerPlayer player = asPlayer(source);
         if (player == null) {
@@ -531,7 +523,7 @@ public final class BrCommand {
         net.minecraft.core.BlockPos pos = result instanceof net.minecraft.world.phys.BlockHitResult
                 ? ((net.minecraft.world.phys.BlockHitResult) result).getBlockPos().above()
                 : player.blockPosition();
-        if (LootSpawner.INSTANCE.forceSpawnDebug(player, pos)) {
+        if (LootSpawner.current().forceSpawnDebug(player, pos)) {
             source.sendSuccess(() -> BrText.of("已在 " + pos.toShortString() + " 强制生成并填充物资箱"), false);
             return SUCCESS;
         }
@@ -539,13 +531,13 @@ public final class BrCommand {
         return FAILURE;
     }
 
-    /** /paimengmods br debug tploot：显示最近 5 个箱子，并传送到最近箱子上方。 */
+    /** /paimengmods manager debug tploot：显示最近 5 个箱子，并传送到最近箱子上方。 */
     private static int debugTeleportLoot(CommandSourceStack source) {
         ServerPlayer player = asPlayer(source);
         if (player == null) {
             return FAILURE;
         }
-        List<BlockPos> nearest = LootSpawner.INSTANCE.latestPlacedChests(player.level().dimension(), 5);
+        List<BlockPos> nearest = LootSpawner.current().latestPlacedChests(player.level().dimension(), 5);
         if (nearest.isEmpty()) {
             source.sendFailure(BrText.of("当前维度没有已记录的物资箱。"));
             return FAILURE;
@@ -563,12 +555,55 @@ public final class BrCommand {
         return SUCCESS;
     }
 
-    /** /paimengmods br debug win：强制触发“大吉大利，今晚吃鸡”结算流程。 */
+    /**
+     * /paimengmods manager debug bot：传送到随机一个存活人机（BattleRoyaleBot）身边。
+     * 扫描全部维度的实体，收集存活且未移除的人机，随机挑一个，把执行者送到它脚下旁边一格。
+     */
+    private static int debugTeleportBot(CommandSourceStack source) {
+        ServerPlayer player = asPlayer(source);
+        if (player == null) {
+            return FAILURE;
+        }
+        List<BattleRoyaleBot> bots = new ArrayList<>();
+        for (ServerLevel level : RoomManager.levels(source.getServer())) {
+            for (var entity : level.getAllEntities()) {
+                if (entity instanceof BattleRoyaleBot bot && bot.isAlive() && !bot.isRemoved()) {
+                    bots.add(bot);
+                }
+            }
+        }
+        if (bots.isEmpty()) {
+            source.sendFailure(BrText.of("当前世界上没有任何存活的人机，无法传送。"));
+            return FAILURE;
+        }
+        BattleRoyaleBot target = bots.get(java.util.concurrent.ThreadLocalRandom.current().nextInt(bots.size()));
+        ServerLevel targetLevel = target.level() instanceof ServerLevel sl ? sl : (ServerLevel) player.level();
+        // 落在人机脚下旁边一格，避免直接卡进人机碰撞箱。
+        double x = target.getX() + 1.0D;
+        double y = target.getY();
+        double z = target.getZ();
+        String name = target.getCustomName() == null ? target.getStringUUID() : target.getCustomName().getString();
+        player.teleportTo(targetLevel, x, y, z, target.getYRot(), player.getXRot());
+        final int total = bots.size();
+        source.sendSuccess(() -> BrText.of("已在 " + total + " 个存活人机中随机传送到 " + name
+                + " 身边：(" + (int) x + ", " + (int) y + ", " + (int) z + ")"), false);
+        return SUCCESS;
+    }
+
+    /** /paimengmods manager debug win：强制触发“大吉大利，今晚吃鸡”结算流程。 */
     private static int debugWin(CommandSourceStack source) {
-        SettlementNotifier.INSTANCE.debugForceWin(source.getServer(), source.getPlayer());
-        boolean activeMatch = GameManager.INSTANCE.getPhase().isActiveMatch();
+        if (com.paimeng.battleroyale.game.mode.AssaultMode.selected()) {
+            source.sendFailure(BrText.of("攻防模式不使用吃鸡调试结算。"));
+            return FAILURE;
+        }
+        if (com.paimeng.battleroyale.game.mode.TeamDeathmatch.selected()) {
+            source.sendFailure(BrText.of("团队竞技只能由队伍达到目标击杀数获胜，不使用吃鸡调试结算。"));
+            return FAILURE;
+        }
+        SettlementNotifier.current().debugForceWin(source.getServer(), source.getPlayer());
+        boolean activeMatch = GameManager.current().getPhase().isActiveMatch();
         if (activeMatch) {
-            GameManager.INSTANCE.requestStop(source.getServer());
+            GameManager.current().requestStop(source.getServer());
             source.sendSuccess(() -> BrText.of("已强制触发吃鸡结算流程：Title + 烟花，8 秒后传送回大厅并重置地图。"), false);
         } else {
             source.sendSuccess(() -> BrText.of("当前不在进行中的对局，仅演示吃鸡 Title 与烟花；开局后执行可看到 8 秒倒计时传送与地图重置。"), false);
@@ -576,12 +611,13 @@ public final class BrCommand {
         return SUCCESS;
     }
 
+    /** /paimengmods manager stop：强制结束本局大逃杀并清空全部等待队列。原 br 分区，已迁到 manager。 */
     private static int stop(CommandSourceStack source) {
-        if (!GameManager.INSTANCE.requestStop(source.getServer())) {
+        if (!GameManager.current().requestStop(source.getServer())) {
             source.sendFailure(BrText.of("当前没有进行中的大逃杀对局。"));
             return FAILURE;
         }
-        MapQueue.INSTANCE.clearAll();
+        MapQueue.current().clearAll();
         source.sendSuccess(() -> BrText.of("已强制结束本局大逃杀。"), false);
         return SUCCESS;
     }
@@ -647,15 +683,6 @@ public final class BrCommand {
             }
         }
         return draft;
-    }
-
-    private static int scanMapImports(CommandSourceStack source) {
-        ServerPlayer player = asPlayer(source);
-        if (player == null) return FAILURE;
-        var entries = MapManager.INSTANCE.scanImports();
-        MapEditorSync.sendArchives(player, entries);
-        source.sendSuccess(() -> BrText.of("已扫描导入目录，可用存档：" + entries.size()), false);
-        return SUCCESS;
     }
 
     private static int enterArchive(CommandSourceStack source, String archiveName) {
@@ -735,6 +762,7 @@ public final class BrCommand {
         } else if (map.manualLootSpawns == null) {
             map.manualLootSpawns = new java.util.ArrayList<>();
         }
+        if (existing == null || mapId.equals(draft.mapId)) map.copyShopPoints(draft);
         if (selection.archivePath != null && !selection.archivePath.isBlank()) {
             map.sourceArchivePath = selection.archivePath;
         }
@@ -768,12 +796,16 @@ public final class BrCommand {
      * 直接跳过剩余倒计时、立刻结束热身进入航线阶段（生成飞机并拉人上机）。
      */
     private static int managerStart(CommandSourceStack source) {
-        WarmupManager warmup = WarmupManager.INSTANCE;
+        WarmupManager warmup = WarmupManager.current();
         if (warmup.isCountdownStarted()) {
             // [BR-MATCHTEAM] 倒计时现在在 PREPARING 阶段跑：再次执行 = 跳过剩余倒计时直接上飞机。
-            if (GameManager.INSTANCE.getPhase() == GamePhase.PREPARING
+            if (GameManager.current().getPhase() == GamePhase.PREPARING
                     && warmup.skipCountdown(source.getServer())) {
-                source.sendSuccess(() -> BrText.of("检测到倒计时进行中：已强制跳过剩余倒计时，所有人立即进入航线阶段。"), false);
+                boolean tdm = com.paimeng.battleroyale.game.mode.TeamDeathmatch.selected();
+                boolean assault = com.paimeng.battleroyale.game.mode.AssaultMode.selected();
+                source.sendSuccess(() -> BrText.of(tdm ? "已跳过倒计时，团队竞技开始。"
+                        : assault ? "已跳过倒计时，攻防模式开始。"
+                        : "检测到倒计时进行中：已强制跳过剩余倒计时，所有人立即进入航线阶段。"), false);
                 return SUCCESS;
             }
             source.sendFailure(BrText.of("倒计时已经在进行中，不能重复开始。"));
@@ -783,29 +815,33 @@ public final class BrCommand {
             source.sendFailure(BrText.of("当前没有等待中的玩家，无法开始倒计时。"));
             return FAILURE;
         }
-        // [BR-MATCHTEAM 模块一] 管理员强制开局：无视独立队伍数门槛，直接 WAITING → PREPARING
-        // （事件链同步完成 MatchTeam 分配 + 进场传送 + 起准备倒计时）。
+        // [BR-MATCHTEAM 模块一 → BR-WARMUP-CFG] 管理员强制开局：无视开局人数门槛，
+        // 直接 WAITING → PREPARING（事件链同步完成 MatchTeam 分配 + 进场传送 + 起准备倒计时）。
         if (!warmup.forceStart(source.getServer())) {
             source.sendFailure(BrText.of("强制开始失败，状态已变化，请重试。"));
             return FAILURE;
         }
-        source.sendSuccess(() -> BrText.of("已强制开局：临时队伍分配完成，" + WarmupManager.COUNTDOWN_SECONDS
-                + " 秒准备倒计时开始（无视队伍数门槛），玩家仍处于无敌状态；强制期间有人退出不打断。"), false);
+        // [BR-WARMUP-CFG] 倒计时时长读达标地图的 warmupSeconds，回执报实际秒数。
+        source.sendSuccess(() -> BrText.of("已强制开局：临时队伍分配完成，" + warmup.countdownSeconds()
+                + " 秒准备倒计时开始（无视开局人数门槛），玩家仍处于无敌状态；强制期间有人退出不打断。"), false);
         return SUCCESS;
     }
 
-    /** /paimengmods manager：直接执行时列出子命令，避免只报「未知或不完整的命令」。 */
+    /** /paimengmods manager：直接执行时列出全部管理员子命令，避免只报「未知或不完整的命令」。 */
     private static int managerHelp(CommandSourceStack source) {
-        source.sendSuccess(() -> BrText.of("【地图管理】子命令："), false);
+        source.sendSuccess(() -> BrText.of("【地图管理 · 管理员指令】（需 OP2）子命令："), false);
         source.sendSuccess(() -> BrText.of("  gui —— 打开地图编辑器"), false);
         source.sendSuccess(() -> BrText.of("  start —— 强制开始热身倒计时；倒计时中再次执行则立即跳过剩余倒计时进入航线"), false);
+        source.sendSuccess(() -> BrText.of("  stop [房间ID] —— 强停指定房间，省略时作用于所在房间；stopall 强停全服对局"), false);
         source.sendSuccess(() -> BrText.of("  enter <存档名> / leave —— 进入 / 离开编辑副本"), false);
         source.sendSuccess(() -> BrText.of("  add_map <mapId> <显示名> —— 把当前选区保存为地图"), false);
         source.sendSuccess(() -> BrText.of("  select pos1 / pos2 / clear —— 圈选区（编辑副本=地图范围，游戏维度=出生岛范围）"), false);
         source.sendSuccess(() -> BrText.of("  loot add <名字> —— 在当前位置添加物资点（编辑副本或游戏维度）"), false);
-        source.sendSuccess(() -> BrText.of("  spawn set / get —— 保存 / 查看出生岛区域（游戏维度）"), false);
-        source.sendSuccess(() -> BrText.of("  game —— 游戏维度（enter / leave / spawn / rebuild）"), false);
+        source.sendSuccess(() -> BrText.of("  loot_tool / chest_tool —— 领取物资点地标工具 / 物资箱生成工具（原 br 分区，已迁到这里）"), false);
+        source.sendSuccess(() -> BrText.of("  spawn set / get —— 保存 / 查看出生点与出生岛范围（游戏维度，唯一路径）"), false);
+        source.sendSuccess(() -> BrText.of("  game —— 游戏维度（enter / leave / rebuild）"), false);
         source.sendSuccess(() -> BrText.of("  map preview [mapId] [batchSize] [memoryLimit] —— 服务端后台预生成小地图底图（只存内存）"), false);
+        source.sendSuccess(() -> BrText.of("  debug —— 调试（loot / tploot / bot / win）"), false);
         return SUCCESS;
     }
 
@@ -855,8 +891,8 @@ public final class BrCommand {
         source.sendSuccess(() -> BrText.of("【游戏维度】子命令："), false);
         source.sendSuccess(() -> BrText.of("  enter <mapId> —— 进入该地图的游戏维度（不存在则生成）"), false);
         source.sendSuccess(() -> BrText.of("  leave —— 回到进入游戏维度前的位置"), false);
-        source.sendSuccess(() -> BrText.of("  spawn set / spawn get —— 设置 / 查看出生点"), false);
         source.sendSuccess(() -> BrText.of("  rebuild <mapId> —— 删除旧维度数据并重新复制区块"), false);
+        source.sendSuccess(() -> BrText.of("（出生点请用更短的 /paimengmods manager spawn set / get，功能相同，game spawn 分支已合并删除）"), false);
         Collection<GameMap> maps = MapManager.INSTANCE.listMaps();
         if (maps.isEmpty()) {
             source.sendSuccess(() -> BrText.of("当前没有任何已保存地图。"), false);
@@ -910,30 +946,13 @@ public final class BrCommand {
         if (player == null) {
             return FAILURE;
         }
+        if (RoomManager.at(player.level().dimension())!=null) return RoomManager.call(player,()->leave(source));
         String error = GameWorldManager.leave(player);
         if (error != null) {
             source.sendFailure(BrText.of(error));
             return FAILURE;
         }
         source.sendSuccess(() -> BrText.of("已离开游戏维度"), false);
-        return SUCCESS;
-    }
-
-    /** /paimengmods manager game spawn set：在游戏维度里把当前位置设为出生点并写回 JSON。 */
-    private static int gameSpawnSet(CommandSourceStack source) {
-        ServerPlayer player = asPlayer(source);
-        if (player == null) {
-            return FAILURE;
-        }
-        String error = GameWorldManager.setSpawnHere(player);
-        if (error != null) {
-            source.sendFailure(BrText.of(error));
-            return FAILURE;
-        }
-        GameMap map = GameWorldManager.mapForWorld(player.level().dimension());
-        source.sendSuccess(() -> BrText.of(String.format("出生点已设为 (%.1f, %.1f, %.1f)，已写入地图 %s",
-                map == null ? 0 : map.spawnX, map == null ? 0 : map.spawnY, map == null ? 0 : map.spawnZ,
-                map == null ? "?" : map.mapId)), false);
         return SUCCESS;
     }
 
@@ -1099,7 +1118,9 @@ public final class BrCommand {
 
     /**
      * /paimengmods manager spawn：直接执行时列出子命令。
-     * 与 {@code manager game spawn} 是同一套实现，只是多给一条更短的路径。
+     * 现在是出生点 / 出生岛的唯一指令路径——原来的 {@code manager game spawn set|get}
+     * 与本分支功能重复（前者只能设/看裸出生点，这里圈好范围还能连出生岛区域一起落盘），
+     * 已删除合并过来。
      */
     private static int spawnHelp(CommandSourceStack source) {
         source.sendSuccess(() -> BrText.of("【出生岛】子命令："), false);
@@ -1110,6 +1131,8 @@ public final class BrCommand {
 
     /**
      * /paimengmods manager spawn set：在游戏维度里把出生岛区域写回地图 JSON。
+     *（原 /paimengmods manager game spawn set 与本指令功能重复，已删除合并到这里：
+     * 范围没圈齐时它本来就等价于只设出生点，圈齐了还能连出生岛范围一起落盘。）
      *
      * <p>范围来自 {@code manager select pos1 / pos2}（与 spawn_tool 共用同一份角点暂存）；
      * 两点没圈齐时退一步——只把脚下位置记为出生点，并明确提示还差哪一步。
@@ -1192,23 +1215,6 @@ public final class BrCommand {
                         + "，Z " + data.minZ() + "~" + data.maxZ() + "（执行 /paimengmods manager spawn set 写入）"), false);
             }
         }
-        return SUCCESS;
-    }
-
-    /** /paimengmods manager game spawn get：显示当前所在游戏维度地图的出生点。 */
-    private static int gameSpawnGet(CommandSourceStack source) {
-        GameMap map = GameWorldManager.mapForWorld(source.getLevel() == null
-                ? null : source.getLevel().dimension());
-        if (map == null) {
-            source.sendFailure(BrText.of("请先在游戏维度里执行（/paimengmods manager game enter <mapId>）"));
-            return FAILURE;
-        }
-        if (!map.spawnSet) {
-            source.sendSuccess(() -> BrText.of("地图 " + map.mapId + " 尚未设置出生点，进入时将传送到选区中心"), false);
-            return SUCCESS;
-        }
-        source.sendSuccess(() -> BrText.of(String.format("地图 %s 出生点：(%.1f, %.1f, %.1f)",
-                map.mapId, map.spawnX, map.spawnY, map.spawnZ)), false);
         return SUCCESS;
     }
 
@@ -1297,7 +1303,7 @@ public final class BrCommand {
         // [BR-MATCHTEAM 模块三] 对局中展示的是 MatchTeam 座号（1~capacity 号位）；
         // 大厅 / 未开局展示大厅队 —— 数据源不同，互不覆盖。
         com.paimeng.battleroyale.team.MatchTeam matchTeam =
-                com.paimeng.battleroyale.team.MatchTeamManager.INSTANCE.teamOf(player.getUUID());
+                com.paimeng.battleroyale.team.MatchTeamManager.current().teamOf(player.getUUID());
         if (matchTeam != null) {
             final com.paimeng.battleroyale.team.MatchTeam teamRef = matchTeam;
             source.sendSuccess(() -> BrText.mutable("【本局 #" + teamRef.getTeamNumber() + " 队】")

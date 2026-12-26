@@ -43,6 +43,8 @@ public final class MapTileSync {
     /** 超限警告只按玩家去重打印，避免日志刷屏。 */
     private static final Map<UUID, Long> LAST_REQUEST_MS = new ConcurrentHashMap<>();
     private static final Map<UUID, Long> LAST_WARN_MS = new ConcurrentHashMap<>();
+    /** [BR-LOG-QUIET] 每玩家已下发的 Tile 数（只给日志降噪用）。 */
+    private static final Map<UUID, Integer> SENT_COUNT = new ConcurrentHashMap<>();
 
     private MapTileSync() {
     }
@@ -86,6 +88,7 @@ public final class MapTileSync {
         if (player != null) {
             LAST_REQUEST_MS.remove(player.getUUID());
             LAST_WARN_MS.remove(player.getUUID());
+            SENT_COUNT.remove(player.getUUID());
         }
     }
 
@@ -107,9 +110,14 @@ public final class MapTileSync {
             MapTileResponsePayload.write(out, MapTileResponsePayload.empty(request.mapId(), request.tileX(), request.tileZ()));
         }
         ServerPlayNetworking.send(player, RESPONSE_CHANNEL, out);
-        BattleRoyaleMod.LOGGER.info("[BR-MAP-C2] 收到地图 Tile 请求 mapId={} tile=({}, {})，已发送回客户端（{} 字节，{}）",
-                request.mapId(), request.tileX(), request.tileZ(), out.readableBytes(),
-                payload.present() ? payload.width() + "x" + payload.height() + " 有数据" : "空包");
+        // [BR-LOG-QUIET] 全图 1024 块，逐块 INFO 会把服务端日志刷满 1024 行（房主磁盘和主线程都白花）：
+        // 只打第一块、每 64 块一次，最后一块由客户端的"下载完成"收尾。
+        int sentCount = SENT_COUNT.merge(player.getUUID(), 1, Integer::sum);
+        if (sentCount == 1 || sentCount % 64 == 0) {
+            BattleRoyaleMod.LOGGER.info("[BR-MAP-C2] 地图 Tile 已下发 {} 块（本次请求 mapId={} tile=({}, {})，{} 字节，{}）",
+                    sentCount, request.mapId(), request.tileX(), request.tileZ(), out.readableBytes(),
+                    payload.present() ? payload.width() + "x" + payload.height() + " 有数据" : "空包");
+        }
     }
 
     /** 从底图切一块 Tile；越界回空包。 */

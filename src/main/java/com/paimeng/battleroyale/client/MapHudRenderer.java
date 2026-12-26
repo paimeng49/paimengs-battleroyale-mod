@@ -24,6 +24,7 @@ public final class MapHudRenderer {
     private static final int SIZE = 100;
     /** 小地图距屏幕边缘的像素。 */
     private static final int EDGE = 8;
+    static final int SIDE_CLEARANCE = SIZE + EDGE;
     /** 上一次打印过位置日志的窗口逻辑尺寸，只在尺寸变化时重新打印。 */
     private static int lastLoggedWidth = -1;
     private static int lastLoggedHeight = -1;
@@ -32,11 +33,10 @@ public final class MapHudRenderer {
     }
 
     public static void render(GuiGraphics graphics, float tickDelta) {
-        PoseStack matrices = graphics.pose();
         Minecraft client = Minecraft.getInstance();
         LocalPlayer player = client.player;
         // 任何界面（包括全屏地图）打开时都不画常驻 HUD：两套坐标不会同屏，也互不覆盖。
-        if (player == null || client.options.hideGui || client.screen != null) {
+        if (player == null || client.options.hideGui || client.options.renderDebug || client.screen != null) {
             return;
         }
         // [BR-HUD-DIM] 维度隔离闸：右上角小地图（连同正下方的缩圈进度条）只属于
@@ -46,6 +46,7 @@ public final class MapHudRenderer {
         if (client.level == null || !GameWorldManager.isGameWorld(client.level.dimension())) {
             return;
         }
+        PoseStack matrices = graphics.pose();
         int scaledWidth = client.getWindow().getGuiScaledWidth();
         int scaledHeight = client.getWindow().getGuiScaledHeight();
         int left = scaledWidth - SIZE - EDGE;

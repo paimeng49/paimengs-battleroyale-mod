@@ -1,4 +1,5 @@
 package com.paimeng.battleroyale.game;
+import com.paimeng.battleroyale.match.RoomManager;
 
 import com.paimeng.battleroyale.BattleRoyaleMod;
 import com.paimeng.battleroyale.map.GameMap;
@@ -60,7 +61,7 @@ import java.util.concurrent.ThreadLocalRandom;
  */
 public final class LootSpawner {
 
-    public static final LootSpawner INSTANCE = new LootSpawner();
+    public static LootSpawner current() { return RoomManager.service(LootSpawner.class, LootSpawner::new); }
 
     /** 每个服务端 tick 最多预铺的箱子数；世界改动始终在主线程完成。 */
     public static final int PRELOAD_BATCH_PER_TICK = 3;
@@ -145,13 +146,13 @@ public final class LootSpawner {
     public void prepareForNewMatch(MinecraftServer server) {
         stop(server);
         if (server != null) {
-            for (ServerLevel world : server.getAllLevels()) {
+            for (ServerLevel world : RoomManager.levels(server)) {
                 if (GameWorldManager.isGameWorld(world.dimension())) {
                     clearLootChests(world);
                 }
             }
         }
-        PLACED_CHESTS.clear();
+        RoomManager.clearLedger(PLACED_CHESTS);
         BattleRoyaleMod.LOGGER.info("[BR-LOOT] PREPARING 清场完成：准备阶段不生成物资箱");
     }
 
@@ -163,8 +164,8 @@ public final class LootSpawner {
         }
         tickCounter = 0;
         // 上一局的台账（若有残留）随新一局开始作废：方块清理已在 ENDED→安全重置里做过。
-        PLACED_CHESTS.clear();
-        for (ServerLevel world : server.getAllLevels()) {
+        RoomManager.clearLedger(PLACED_CHESTS);
+        for (ServerLevel world : RoomManager.levels(server)) {
             ResourceKey<Level> key = world.dimension();
             if (!GameWorldManager.isGameWorld(key)) {
                 continue;
@@ -179,7 +180,7 @@ public final class LootSpawner {
             runtime.poolConfig = LootPoolParser.cleanConfiguration(map.lootPool);
             // [BR-LOOT-SAVE-FIX] 传原始串（不是清洗后的）：判空回退时日志要照原样打出来，
             // 才能分清是「网络包传了个空串」还是「解析器把配置切坏了」。
-            runtime.pool = resolvePool(map.lootPool, map.mapId);
+            runtime.pool = resolvePool(map);
             if (runtime.pool.isEmpty()) {
                 BattleRoyaleMod.LOGGER.warn("[BR-LOOT] 地图 {} 连内置默认池都不可用：本局不刷新物资箱",
                         map.mapId);
@@ -218,6 +219,14 @@ public final class LootSpawner {
      * 物资组补一张占位纸，所以不能只看列表空不空——只剩占位纸等价于「一个真东西都没配出来」，
      * 这种图必须回退默认池，否则全图箱子刷成一沓纸。
      */
+    private static List<List<ItemStack>> resolvePool(GameMap map) {
+        var base = resolvePool(map.lootPool, map.mapId);
+        if (!map.enableFrozenMode) return base;
+        var pool = new java.util.ArrayList<>(base);
+        pool.add(List.of(new ItemStack(FuelCampfire.BLOCK), new ItemStack(net.minecraft.world.item.Items.COAL, 3)));
+        return pool;
+    }
+
     private static List<List<ItemStack>> resolvePool(String rawConfig, String mapId) {
         String cleaned = LootPoolParser.cleanConfiguration(rawConfig);
         if (cleaned.isEmpty()) {
@@ -247,7 +256,7 @@ public final class LootSpawner {
         runtimes.clear();
         tickCounter = 0;
         // [BR-LOOT-SCAN] 整局结束：作废所有维度的扫描任务（下一局 region 重新复制必须重扫）。
-        LootPointScanner.INSTANCE.cancelAll();
+        LootPointScanner.INSTANCE.cancel(RoomManager.current().dimension);
     }
 
     /**
@@ -282,7 +291,7 @@ public final class LootSpawner {
 
     /** 关服 / 全局重置兜底：台账整体作废（磁盘状态由各维度的 save 流程负责）。 */
     public static void clearTracking() {
-        PLACED_CHESTS.clear();
+        RoomManager.clearLedger(PLACED_CHESTS);
     }
 
     // ==================================================================
@@ -293,7 +302,7 @@ public final class LootSpawner {
         if (server == null || runtimes.isEmpty()) {
             return;
         }
-        GamePhase phase = GameManager.INSTANCE.getPhase();
+        GamePhase phase = GameManager.current().getPhase();
         // 物资只允许从 FLIGHT 开始生成；PREPARING 绝不消费生成队列。
         if (phase != GamePhase.FLIGHT && phase != GamePhase.RUNNING) {
             return; // 双保险：正常生命周期里离开本局已 stop()
@@ -543,7 +552,7 @@ public final class LootSpawner {
         }
         runtime.poolConfig = config;
         // [BR-LOOT-SAVE-FIX] 同样传原始串：热更新回退默认池时，日志要打的是服务端真实收到的原文。
-        runtime.pool = resolvePool(runtime.map.lootPool, runtime.map.mapId);
+        runtime.pool = resolvePool(runtime.map);
         BattleRoyaleMod.LOGGER.info("[BR-LOOT] 地图 {} lootPool 已热更新：现使用 {} 个物资组（配置：{}）",
                 runtime.map.mapId, runtime.pool.size(),
                 config.isEmpty() ? "内置默认池" : config);
@@ -766,7 +775,7 @@ public final class LootSpawner {
         }
         map.normalizeLootConfiguration();
         DimRuntime runtime = new DimRuntime(world.dimension(), map);
-        runtime.pool = resolvePool(map.lootPool, map.mapId);
+        runtime.pool = resolvePool(map);
         if (runtime.pool.isEmpty() || !world.getBlockState(pos).isAir()) {
             return false;
         }
@@ -849,7 +858,7 @@ public final class LootSpawner {
 
     private static boolean hasMatchPlayer(ServerLevel world) {
         for (ServerPlayer player : world.getPlayers(p -> true)) {
-            if (GameManager.INSTANCE.isJoined(player.getGameProfile().getName())) {
+            if (GameManager.current().isJoined(player.getGameProfile().getName())) {
                 return true;
             }
         }

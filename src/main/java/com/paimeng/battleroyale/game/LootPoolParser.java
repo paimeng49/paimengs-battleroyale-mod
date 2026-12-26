@@ -172,6 +172,27 @@ public final class LootPoolParser {
         return groups;
     }
 
+    /** 自选终端用同一套语法，但任何一项写错都回退整池，不发占位纸。 */
+    public static List<List<ItemStack>> parseTerminal(String text, String mapId) {
+        return parseStrict(text, "BR-TDM-TERMINAL", mapId);
+    }
+
+    public static List<List<ItemStack>> parseStrict(String text, String tag, String mapId) {
+        String cleaned = cleanConfiguration(text);
+        if (cleaned.isEmpty()) return List.of();
+        List<List<ItemStack>> groups = new ArrayList<>();
+        for (String group : cleaned.split(Pattern.quote(GROUP_SEPARATOR), -1)) {
+            List<ItemStack> stacks = new ArrayList<>();
+            for (String token : group.split(Pattern.quote(ITEM_SEPARATOR), -1)) {
+                ItemStack stack = parseItem(token, tag, mapId);
+                if (stack == null || stack.isEmpty()) return List.of();
+                stacks.add(stack);
+            }
+            groups.add(stacks);
+        }
+        return groups;
+    }
+
     /** 占位物品：一张改名为 {@link #INVALID_PLACEHOLDER_NAME} 的纸。任何异常都返回 null，绝不影响调用方。 */
     private static ItemStack invalidPlaceholder() {
         try {

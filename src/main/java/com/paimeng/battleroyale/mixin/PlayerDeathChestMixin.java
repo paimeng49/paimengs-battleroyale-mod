@@ -33,7 +33,9 @@ public abstract class PlayerDeathChestMixin {
     private void battleroyale$deathChest(DamageSource source, CallbackInfo ci) {
         // ServerPlayer 只存在于服务端；客户端的玩家实体与远程玩家动画天然不命中，无需再查 isClientSide。
         if ((Object) this instanceof ServerPlayer player) {
-            DeathChestManager.onDeath(player);
+            try (var scope = com.paimeng.battleroyale.match.RoomManager.enter(player)) {
+                DeathChestManager.onDeath(player);
+            }
         }
     }
 }

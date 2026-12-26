@@ -28,6 +28,16 @@ public final class FullscreenMapScreen extends Screen {
     private boolean dragging;
     private double lastMouseX;
     private double lastMouseY;
+    // [BR-MAP-PING] 左键"点击 vs 拖拽"判定：按下位置与时间，松手时没移动多远
+    // 且没拖太久就当作一次普通标点（点地图 = WAYPOINT，敌人标点仍只能 V 键双击）。
+    private double pressX;
+    private double pressY;
+    private long pressAtMs;
+    private boolean dragMoved;
+
+    /** 点击判定阈值：位移 ≤3 屏幕像素且时长 ≤300ms 视为一次点击标点。 */
+    private static final double CLICK_MAX_MOVE = 3.0;
+    private static final long CLICK_MAX_HOLD_MS = 300L;
 
     public FullscreenMapScreen() {
         super(Component.literal("全屏地图"));
@@ -56,13 +66,20 @@ public final class FullscreenMapScreen extends Screen {
         return MapRenderer.fitZoom(region[2] - region[0], region[3] - region[1]);
     }
 
-    /** 地图区域四边：left, top, right, bottom（屏幕缩放像素坐标）。 */
+    private final int[] region = new int[4];
+    private static final Component LOADING = Component.literal("地图数据加载中…");
+
+    /** 地图区域四边；渲染及输入都复用同一个小数组。 */
     private int[] regionBounds() {
         int regionLeft = (int) Math.round(width * (1.0 - REGION_WIDTH_RATIO) / 2.0);
         int regionRight = width - regionLeft;
         int regionTop = (int) Math.round(height * REGION_TOP_RATIO);
         int regionBottom = (int) Math.round(regionTop + height * REGION_HEIGHT_RATIO);
-        return new int[]{regionLeft, regionTop, regionRight, regionBottom};
+        region[0] = regionLeft;
+        region[1] = regionTop;
+        region[2] = regionRight;
+        region[3] = regionBottom;
+        return region;
     }
 
     @Override
@@ -88,12 +105,9 @@ public final class FullscreenMapScreen extends Screen {
             } finally {
                 matrices.popPose();
             }
-        } else {
-            String hint = minecraft.player == null ? "" : "地图数据加载中…";
-            if (!hint.isEmpty()) {
-                GuiDraw.drawCenteredText(matrices, font, Component.literal(hint),
-                        (regionLeft + regionRight) / 2, (regionTop + regionBottom) / 2, 0xFFCCCCCC);
-            }
+        } else if (minecraft.player != null) {
+            GuiDraw.drawCenteredText(matrices, font, LOADING,
+                    (regionLeft + regionRight) / 2, (regionTop + regionBottom) / 2, 0xFFCCCCCC);
         }
         super.render(graphics, mouseX, mouseY, delta);
     }
@@ -111,6 +125,10 @@ public final class FullscreenMapScreen extends Screen {
     public boolean mouseClicked(double mouseX, double mouseY, int button) {
         if (button == 0) {
             dragging = true;
+            dragMoved = false;
+            pressX = mouseX;
+            pressY = mouseY;
+            pressAtMs = System.currentTimeMillis();
             lastMouseX = mouseX;
             lastMouseY = mouseY;
             return true;
@@ -120,13 +138,37 @@ public final class FullscreenMapScreen extends Screen {
 
     @Override
     public boolean mouseReleased(double mouseX, double mouseY, int button) {
-        if (button == 0) dragging = false;
+        if (button == 0) {
+            dragging = false;
+            // [BR-MAP-PING] 左键点击（没拖拽）：屏幕坐标逆算世界坐标，发普通标点。
+            // 拖拽平移与点击互不干扰——按住拖动过 3 像素以上就只平移不标点。
+            boolean click = !dragMoved
+                    && Math.hypot(mouseX - pressX, mouseY - pressY) <= CLICK_MAX_MOVE
+                    && System.currentTimeMillis() - pressAtMs <= CLICK_MAX_HOLD_MS;
+            dragMoved = false;
+            if (click && MapRenderer.hasBaseMap()) {
+                int[] region = regionBounds();
+                if (mouseX >= region[0] && mouseX < region[2]
+                        && mouseY >= region[1] && mouseY < region[3]) {
+                    double[] world = MapRenderer.fullscreenScreenToWorld(
+                            mouseX, mouseY, region[0], region[1], region[2], region[3],
+                            zoom, panX, panY);
+                    if (world != null) {
+                        MapPingClient.sendAt(minecraft, world[0], world[1]);
+                    }
+                }
+            }
+            return true;
+        }
         return super.mouseReleased(mouseX, mouseY, button);
     }
 
     @Override
     public boolean mouseDragged(double mouseX, double mouseY, int button, double deltaX, double deltaY) {
         if (dragging && button == 0) {
+            if (Math.hypot(mouseX - pressX, mouseY - pressY) > CLICK_MAX_MOVE) {
+                dragMoved = true;
+            }
             panX += mouseX - lastMouseX;
             panY += mouseY - lastMouseY;
             lastMouseX = mouseX;

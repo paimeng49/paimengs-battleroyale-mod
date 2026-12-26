@@ -41,8 +41,22 @@ public final class MapListSyncPayload {
             buf.writeDouble(map.flightSpeed); // [BR-FLIGHT-SPEED] 详情面板回显用
             buf.writeDouble(map.zoneTtkSeconds); // [r148-TTK] 地图级圈外淘汰秒数回显用
             // [BR-MATCHTEAM] 队伍上限也要进列表包：详情面板 reloadDetailFromList 读的就是这份。
-            buf.writeInt(map.maxTeams);
+            buf.writeInt(map.maxRooms);
+        buf.writeInt(map.runningRooms);
+        buf.writeInt(map.maxTeams);
             buf.writeInt(map.maxTeamSize);
+            // [BR-WARMUP-CFG] 热身配置同理：不进列表包的话服务端回推会把它打回默认值。
+            buf.writeInt(map.warmupSeconds);
+            buf.writeInt(map.requiredPlayersToStart);
+            // [BR-REDZONE 模块一] 轰炸区配置同理：不进列表包服务端回推会把它打回默认值。
+            buf.writeInt(map.maxBotFill);
+            buf.writeBoolean(map.enableFrozenMode);
+            buf.writeInt(map.blizzardCount);
+            buf.writeInt(map.blizzardDurationSeconds);
+            buf.writeInt(map.clearWeatherDurationSeconds);
+            buf.writeInt(map.botWaveIntervalSeconds); // [BR-BOT-WAVE] 人机补刷间隔（秒）
+            buf.writeInt(map.redZoneRadius);
+            buf.writeInt(map.redZoneIntervalSeconds);
             // [BR-LOOT-SAVE-FIX] 物资刷新配置必须一起回推：早先这五个字段没进列表包，
             // 详情面板保存成功后服务端立刻回推列表（MapListSync.send）→
             // reloadDetailFromList 把面板副本换成列表里这份「缺字段空壳」，
@@ -62,6 +76,12 @@ public final class MapListSyncPayload {
                 buf.writeVarInt(stage == null ? 0 : stage);
             }
         }
+        // 附在所有旧条目之后，避免旧包被误读成下一条地图。
+        for (int i = 0; i < Math.min(maps.size(), 512); i++) {
+            MapEditorSyncPayload.writeMode(buf, maps.get(i));
+        }
+        for (int i = 0; i < Math.min(maps.size(), 512); i++) MapEditorSyncPayload.writeTdmSettings(buf, maps.get(i));
+        for (int i = 0; i < Math.min(maps.size(), 512); i++) MapEditorSyncPayload.writeAssaultSettings(buf, maps.get(i));
     }
 
     public static List<GameMap> read(FriendlyByteBuf buf) {
@@ -94,8 +114,23 @@ public final class MapListSyncPayload {
             map.zoneTtkSeconds = buf.readDouble(); // [r148-TTK] 与 write 严格同序
             map.normalizeZoneTtk();
             // [BR-MATCHTEAM] 与 write 严格同序。
-            map.maxTeams = buf.readInt();
+            map.maxRooms = Math.min(8, Math.max(1, buf.readInt()));
+        map.runningRooms = buf.readInt();
+        map.maxTeams = buf.readInt();
             map.maxTeamSize = buf.readInt();
+            // [BR-WARMUP-CFG] 与 write 严格同序：热身秒数与开局人数门槛，读完统一过治理闸。
+            map.warmupSeconds = buf.readInt();
+            map.requiredPlayersToStart = buf.readInt();
+            // [BR-REDZONE 模块一] 与 write 严格同序，随同一道治理闸。
+            map.maxBotFill = Math.max(0, Math.min(100, buf.readInt()));
+            map.enableFrozenMode = buf.readBoolean();
+            map.modeId = map.enableFrozenMode ? "frozen" : "classic";
+            map.blizzardCount = buf.readInt();
+            map.blizzardDurationSeconds = buf.readInt();
+            map.clearWeatherDurationSeconds = buf.readInt();
+            map.botWaveIntervalSeconds = buf.readInt(); // [BR-BOT-WAVE] 与 write 严格同序
+            map.redZoneRadius = buf.readInt();
+            map.redZoneIntervalSeconds = buf.readInt();
             map.normalizeMatchLimits();
             // [BR-LOOT-SAVE-FIX] 与 write 严格同序：两个物资池 + 两个上限 + 空投触发阶段。
             // 读完立刻过治理闸，客户端面板拿到的永远是合法配置。
@@ -111,6 +146,11 @@ public final class MapListSyncPayload {
             map.normalizeLootConfiguration();
             maps.add(map);
         }
+        if (buf.isReadable()) {
+            for (GameMap map : maps) MapEditorSyncPayload.readMode(buf, map);
+        }
+        if (buf.isReadable()) for (GameMap map : maps) MapEditorSyncPayload.readTdmSettings(buf, map);
+        if (buf.isReadable()) for (GameMap map : maps) MapEditorSyncPayload.readAssaultSettings(buf, map);
         return maps;
     }
 }

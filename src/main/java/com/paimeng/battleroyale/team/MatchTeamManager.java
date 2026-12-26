@@ -1,4 +1,5 @@
 package com.paimeng.battleroyale.team;
+import com.paimeng.battleroyale.match.RoomManager;
 
 import com.paimeng.battleroyale.BattleRoyaleMod;
 import com.paimeng.battleroyale.event.EventBus;
@@ -54,7 +55,7 @@ import java.util.UUID;
  */
 public final class MatchTeamManager {
 
-    public static final MatchTeamManager INSTANCE = new MatchTeamManager();
+    public static MatchTeamManager current() { return RoomManager.service(MatchTeamManager.class, MatchTeamManager::new); }
 
     /** 本局是否已经分配过 MatchTeam（PREPARING 起生效，回 WAITING 销毁）。 */
     private boolean active;
@@ -91,22 +92,24 @@ public final class MatchTeamManager {
     }
 
     // ------------------------------------------------------------------
-    // 开局门槛（模块一）：WAITING 阶段看的是独立队伍数，不是总人数
+    // 开局门槛（模块一 → [BR-WARMUP-CFG] 改造）：WAITING 阶段按等待区总人数触发
     // ------------------------------------------------------------------
 
     /**
-     * 任意一张等待中的地图，其“独立队伍数”达到该地图配置的 maxTeams 即可自动开局。
-     * 独立队伍 = 大厅队（不管几人，整队算 1 支）；没建队的散人一人算一支。
+     * [BR-WARMUP-CFG] 任意一张等待中的地图，<b>等待区总玩家数</b>达到该地图配置的
+     * {@code requiredPlayersToStart} 即可自动开局。返回这张达标的地图，
+     * 供 {@code WarmupManager} 读取它的 {@code warmupSeconds} 起准备倒计时；
+     * 没有地图达标返回 null。
      *
      * <p>第三步校验失败过的地图，只要等待队列还是那批人（签名没变）就跳过：
      * 否则每秒都会“达标 → 分配失败 → 回大厅”死循环刷屏；有人进出队列即自动放行重试。
      */
-    public boolean thresholdReached(MinecraftServer server) {
+    public GameMap startReadyMap(MinecraftServer server) {
         if (server == null) {
-            return false;
+            return null;
         }
-        for (String mapId : MapQueue.INSTANCE.waitingMapIds()) {
-            GameMap map = MapManager.INSTANCE.getMap(mapId);
+        for (String mapId : MapQueue.current().waitingMapIds()) {
+            GameMap map = RoomManager.config(mapId);
             if (map == null) {
                 continue;
             }
@@ -114,20 +117,46 @@ public final class MatchTeamManager {
             if (blocked != null && blocked == waitingSignature(mapId)) {
                 continue;
             }
-            if (independentTeamCount(server, mapId) >= effectiveMaxTeams(map)) {
-                return true;
+            if (MapQueue.current().waitingCount(mapId) >= map.startPlayerMinimum()) {
+                return map;
             }
         }
-        return false;
+        return null;
+    }
+
+    /**
+     * [BR-WARMUP-CFG] 管理员强制开局用：当前等待人数最多的一张地图（并列取 mapId
+     * 字典序小者，保证结果稳定）。强开时倒计时读这张图的 warmupSeconds；
+     * 没有任何地图在等人时返回 null。
+     */
+    public GameMap mostPopulatedWaitingMap() {
+        GameMap best = null;
+        int bestCount = 0;
+        for (String mapId : MapQueue.current().waitingMapIds()) {
+            int count = MapQueue.current().waitingCount(mapId);
+            if (count <= 0) {
+                continue;
+            }
+            GameMap map = RoomManager.config(mapId);
+            if (map == null) {
+                continue;
+            }
+            if (best == null || count > bestCount
+                    || (count == bestCount && mapId.compareTo(best.mapId) < 0)) {
+                best = map;
+                bestCount = count;
+            }
+        }
+        return best;
     }
 
     /** 某张地图等待队列里的独立队伍数（离线报名者不计）。 */
     public int independentTeamCount(MinecraftServer server, String mapId) {
         Set<UUID> lobbySeen = new HashSet<>();
         int count = 0;
-        for (UUID playerId : MapQueue.INSTANCE.snapshot(mapId)) {
-            ServerPlayer player = server.getPlayerList().getPlayer(playerId);
-            if (player == null || !GameManager.INSTANCE.isJoined(player.getGameProfile().getName())) {
+        for (UUID playerId : MapQueue.current().snapshot(mapId)) {
+            ServerPlayer player = RoomManager.player(server, playerId);
+            if (player == null || !GameManager.current().isJoined(player.getGameProfile().getName())) {
                 continue;
             }
             Team lobby = TeamManager.INSTANCE.teamOf(playerId);
@@ -150,16 +179,112 @@ public final class MatchTeamManager {
      * @return true = 全部分配成功（调用方继续开局传送）；
      *         false = 有地图第三步校验失败或无可分配玩家，调用方必须把局退回 WAITING。
      */
+    public String teamDeathmatchStartError(MinecraftServer server, GameMap map) {
+        return planTdm(server, map).error();
+    }
+
+    public boolean canFitTdmParty(MinecraftServer server, GameMap map, int size) {
+        List<Integer> sizes = new ArrayList<>();
+        for (var group : collectPremades(server, map)) sizes.add(group.members().size());
+        sizes.add(size);
+        return TdmTeamAllocator.fits(sizes, map.getTdmTeamSize());
+    }
+
+    private TdmTeamAllocator.Plan planTdm(MinecraftServer server, GameMap map) {
+        return TdmTeamAllocator.plan(collectPremades(server, map), map.getTdmTeamSize(), map.isAssault() ? 0 : map.getTdmBotFill());
+    }
+
+    private boolean allocateTdm(MinecraftServer server, GameMap map) {
+        var plan = planTdm(server, map);
+        if (plan.error() != null) return false;
+        var names = new HashSet<String>();
+        makeTdmTeam(map, TdmTeamAllocator.RED, plan.red(), plan.redBots(), names);
+        makeTdmTeam(map, TdmTeamAllocator.BLUE, plan.blue(), plan.blueBots(), names);
+        active = true;
+        startedTeamCount = 2;
+        for (MatchTeam team : teams) TeamSync.syncMatchTeam(team, server);
+        broadcastRoster(server);
+        return true;
+    }
+
+    public String allocateAssault(MinecraftServer server, GameMap map) {
+        var sides = com.paimeng.battleroyale.game.mode.AssaultMode.assignSides(server);
+        var red = new ArrayList<MatchTeamAllocator.Member>();
+        var blue = new ArrayList<MatchTeamAllocator.Member>();
+        for (var p : RoomManager.players(server)) {
+            Integer side = sides.get(p.getUUID());
+            if (side == null) continue;
+            (side == TdmTeamAllocator.RED ? red : blue).add(new MatchTeamAllocator.Member(
+                    p.getUUID(), p.getGameProfile().getName(), 0, isLobbyLeader(p.getUUID())));
+        }
+        if (red.isEmpty() && blue.isEmpty()) return "没有在线参赛者。";
+        int cap = map.getTdmTeamSize();
+        int redBots = 0, blueBots = 0;
+        if (map.assaultAttackersNpcOnly) {
+            redBots = cap;
+            blueBots = Math.min(map.getAssaultBotFill(), cap - blue.size());
+        } else {
+            for (int i = 0; i < map.getAssaultBotFill(); i++) {
+                int r = red.size() + redBots, b = blue.size() + blueBots;
+                if (r >= cap && b >= cap) break;
+                if (r <= b) redBots++;
+                else blueBots++;
+            }
+        }
+        if (red.size() + redBots == 0 || blue.size() + blueBots == 0) {
+            return "攻守双方都需要参赛者，请让部分玩家选择另一方。";
+        }
+        clearInternal();
+        var names = new HashSet<String>();
+        makeTdmTeam(map, TdmTeamAllocator.RED, red, redBots, names);
+        makeTdmTeam(map, TdmTeamAllocator.BLUE, blue, blueBots, names);
+        active = true;
+        startedTeamCount = 2;
+        for (MatchTeam team : teams) TeamSync.syncMatchTeam(team, server);
+        broadcastRoster(server);
+        return null;
+    }
+
+    private void makeTdmTeam(GameMap map, int number, List<MatchTeamAllocator.Member> humans, int bots, Set<String> names) {
+        UUID leader = humans.isEmpty() ? UUID.randomUUID() : humans.get(0).playerId();
+        MatchTeam team = new MatchTeam(UUID.randomUUID(), null, map.mapId, number, leader, map.getTdmTeamSize(), false);
+        teams.add(team);
+        for (var human : humans) {
+            team.addMember(human.playerId(), team.size() + 1, human.name(), false);
+            playerToTeam.put(human.playerId(), team);
+        }
+        for (int i = 0; i < bots; i++) {
+            UUID id = humans.isEmpty() && i == 0 ? leader : UUID.randomUUID();
+            String name;
+            do { name = com.paimeng.battleroyale.game.BotManager.randomName(); } while (!names.add(name));
+            reservedTeams.put(id, team);
+            unfilled.merge(team, 1, Integer::sum);
+            com.paimeng.battleroyale.game.BotManager.current().reserve(id, name, map);
+        }
+    }
+
+    public MatchTeam reservedTeamOf(UUID id) { return reservedTeams.get(id); }
+
+    public int reservedBotsFor(MatchTeam team) { return unfilled.getOrDefault(team, 0); }
+
+    public static String tdmTeamName(int number) {
+        return number == TdmTeamAllocator.RED ? "红队" : "蓝队";
+    }
+
     public boolean allocate(MinecraftServer server) {
         clearInternal();
         if (server == null) {
             return false;
         }
 
+        if (com.paimeng.battleroyale.game.mode.TeamDeathmatch.selected()) {
+            return allocateTdm(server, RoomManager.current().map);
+        }
+
         // 先算后落盘：任何一张地图“重组后爆位”都不生成半套队伍，整局不开。
         LinkedHashMap<GameMap, MatchTeamAllocator.AllocationResult> results = new LinkedHashMap<>();
-        for (String mapId : MapQueue.INSTANCE.waitingMapIds()) {
-            GameMap map = MapManager.INSTANCE.getMap(mapId);
+        for (String mapId : MapQueue.current().waitingMapIds()) {
+            GameMap map = RoomManager.config(mapId);
             if (map == null) {
                 continue;
             }
@@ -184,12 +309,12 @@ public final class MatchTeamManager {
         }
 
         List<ServerPlayer> unqueued = new ArrayList<>();
-        for (String name : GameManager.INSTANCE.getRoster()) {
-            ServerPlayer player = server.getPlayerList().getPlayerByName(name);
+        for (String name : GameManager.current().getRoster()) {
+            ServerPlayer player = RoomManager.named(server, name);
             if (player == null) {
                 continue;                    // 离线报名者：留在名单，重连时按逃跑处理
             }
-            if (MapQueue.INSTANCE.waitingMapOf(player.getUUID()) == null && !GameWorldManager.isGameWorld(player.level().dimension())) {
+            if (MapQueue.current().waitingMapOf(player.getUUID()) == null && !GameWorldManager.isGameWorld(player.level().dimension())) {
                 unqueued.add(player);
             }
         }
@@ -199,7 +324,7 @@ public final class MatchTeamManager {
 
         active = assignedAny;
         if (assignedAny) {
-            startedTeamCount = teams.size();
+            startedTeamCount = teams.size() + unfilled.size();
             // [BR-NAMETAG] 开局当场广播本局花名册（uuid→座号）：
             // 客户端给头顶 NameTag 拼 [N号] 前缀必须拿得到全部队伍的座号表。
             broadcastRoster(server);
@@ -220,9 +345,9 @@ public final class MatchTeamManager {
         List<MatchTeamAllocator.Premade> premades = new ArrayList<>();
         LinkedHashMap<UUID, Team> lobbySeen = new LinkedHashMap<>();
         LinkedHashMap<UUID, List<MatchTeamAllocator.Member>> lobbyMembers = new LinkedHashMap<>();
-        for (UUID playerId : MapQueue.INSTANCE.snapshot(map.mapId)) {
-            ServerPlayer player = server.getPlayerList().getPlayer(playerId);
-            if (player == null || !GameManager.INSTANCE.isJoined(player.getGameProfile().getName())) {
+        for (UUID playerId : MapQueue.current().snapshot(map.mapId)) {
+            ServerPlayer player = RoomManager.player(server, playerId);
+            if (player == null || !GameManager.current().isJoined(player.getGameProfile().getName())) {
                 continue;
             }
             Team lobby = TeamManager.INSTANCE.teamOf(playerId);
@@ -245,6 +370,46 @@ public final class MatchTeamManager {
         return premades;
     }
 
+    // 人机使用独立队伍，不挤占真人上限，也不会把唯一的对手分成队友。
+    private final Map<UUID, MatchTeam> reservedTeams = new java.util.LinkedHashMap<>();
+    private final Map<MatchTeam, Integer> unfilled = new java.util.HashMap<>();
+
+    private void reserveBots(GameMap map, int number, int capacity) {
+        var names = new java.util.HashSet<String>();
+        MatchTeam team = null;
+        for (int i = 0; i < map.maxBotFill; i++) {
+            UUID id = UUID.randomUUID();
+            if (i % capacity == 0) {
+                team = new MatchTeam(UUID.randomUUID(), null, map.mapId, ++number, id, capacity, false);
+            }
+            String name;
+            do { name = com.paimeng.battleroyale.game.BotManager.randomName(); } while (!names.add(name));
+            reservedTeams.put(id, team);
+            unfilled.merge(team, 1, Integer::sum);
+            com.paimeng.battleroyale.game.BotManager.current().reserve(id, name, map);
+        }
+    }
+
+    public void admitBot(UUID id, String name) {
+        MatchTeam team = reservedTeams.remove(id);
+        if (team.size() == 0 && (!com.paimeng.battleroyale.game.mode.AssaultMode.selected() || !teams.contains(team))) teams.add(team);
+        team.addMember(id, team.size() + 1, name, false);
+        playerToTeam.put(id, team);
+        unfilled.compute(team, (key, n) -> n == 1 ? null : n - 1);
+    }
+
+    public void trackAssaultElimination(UUID id, boolean eliminated, MinecraftServer server) {
+        if (!active || !playerToTeam.containsKey(id)) return;
+        boolean changed = eliminated ? eliminatedThisMatch.add(id) : eliminatedThisMatch.remove(id);
+        if (changed) resyncStatusFor(id, server);
+    }
+
+    public boolean eliminateBot(UUID id, MinecraftServer server) {
+        if (!active || !playerToTeam.containsKey(id) || !eliminatedThisMatch.add(id)) return false;
+        resyncStatusFor(id, server);
+        return true;
+    }
+
     /** 第三步失败的报错：广播 + 记闩，防止门槛每秒“达标→失败→回大厅”死循环刷屏。 */
     private void notifyStartFailure(MinecraftServer server, GameMap map, String error) {
         startBlockedSignature.put(map.mapId, waitingSignature(map.mapId));
@@ -258,7 +423,7 @@ public final class MatchTeamManager {
 
     /** 某地图等待队列的签名：进出人即变化，签名一变就放行门槛重试。 */
     private static long waitingSignature(String mapId) {
-        List<UUID> ids = new ArrayList<>(MapQueue.INSTANCE.snapshot(mapId));
+        List<UUID> ids = new ArrayList<>(MapQueue.current().snapshot(mapId));
         java.util.Collections.sort(ids);
         long hash = 1469598103934665603L;
         for (UUID id : ids) {
@@ -309,6 +474,10 @@ public final class MatchTeamManager {
         BattleRoyaleMod.LOGGER.info("[BR-MATCHTEAM] 地图 {}：{} 支临时队伍 / {} 名选手（满编 {} 支，残队 {} 支，空位 {}，上限 {} 队 x {} 人）",
                 map.mapId, teamNumber, seatTotal, result.fullTeams(), result.remnantTeams(),
                 result.freeSlots(), effectiveMaxTeams(map), capacity);
+List<MatchRosterPayload.Entry> entries = new ArrayList<>();
+        for (MatchTeam team : teams) for (MatchTeam.Member member : team.membersSorted()) entries.add(new MatchRosterPayload.Entry(member.playerId(), member.squadIndex()));
+        MatchRosterSync.broadcast(server, new MatchRosterPayload(true, entries));
+        if (teamNumber > 0 && !com.paimeng.battleroyale.game.mode.TeamDeathmatch.selected()) reserveBots(map, teamNumber, capacity);
         return teamNumber > 0;
     }
 
@@ -417,7 +586,7 @@ public final class MatchTeamManager {
     /** [BR-TEAMHUD] 该玩家是否在本局内已被淘汰（含逃跑判定；DownedManager 的瞬时标记也算）。 */
     public boolean wasEliminatedThisMatch(UUID playerId) {
         return playerId != null
-                && (eliminatedThisMatch.contains(playerId) || DownedManager.INSTANCE.isEliminated(playerId));
+                && (eliminatedThisMatch.contains(playerId) || DownedManager.current().isEliminated(playerId));
     }
 
     /**
@@ -429,7 +598,8 @@ public final class MatchTeamManager {
         if (!active || event == null || event.player() == null) {
             return;
         }
-        UUID playerId = event.player().getUUID();
+        if (!(event.player() instanceof ServerPlayer player)) return;
+        UUID playerId = player.getUUID();
         if (!playerToTeam.containsKey(playerId)) {
             return;
         }
@@ -450,7 +620,7 @@ public final class MatchTeamManager {
         if (wasEliminatedThisMatch(playerId)) {
             return com.paimeng.battleroyale.network.TeamSyncPayload.STATUS_ELIMINATED;
         }
-        if (DownedManager.INSTANCE.isDowned(playerId)) {
+        if (DownedManager.current().isDowned(playerId)) {
             return com.paimeng.battleroyale.network.TeamSyncPayload.STATUS_DOWNED;
         }
         return com.paimeng.battleroyale.network.TeamSyncPayload.STATUS_ALIVE;
@@ -515,8 +685,9 @@ public final class MatchTeamManager {
         if (!active) {
             return -1;
         }
-        int alive = 0;
+        int alive = unfilled.size();
         for (MatchTeam team : teams) {
+            if (unfilled.containsKey(team)) continue;
             // [BR-TEAMHUD] 淘汰判定统一走本局名册（含 DownedManager 瞬时标记兜底），
             // 与队伍 HUD 的 ELIMINATED 状态同一份真相。
             for (UUID memberId : team.memberIds()) {
@@ -556,7 +727,7 @@ public final class MatchTeamManager {
         }
         for (MatchTeam team : teams) {
             for (MatchTeam.Member member : team.membersSorted()) {
-                ServerPlayer player = server.getPlayerList().getPlayer(member.playerId());
+                ServerPlayer player = RoomManager.player(server, member.playerId());
                 if (player == null) {
                     continue;
                 }
@@ -587,7 +758,7 @@ public final class MatchTeamManager {
         clearInternal();
         if (server != null) {
             for (UUID playerId : affected) {
-                ServerPlayer player = server.getPlayerList().getPlayer(playerId);
+                ServerPlayer player = RoomManager.player(server, playerId);
                 if (player == null) {
                     continue;
                 }
@@ -614,6 +785,9 @@ public final class MatchTeamManager {
         active = false;
         startedTeamCount = 0;
         teams.clear();
+        reservedTeams.clear();
+        unfilled.clear();
+        com.paimeng.battleroyale.game.BotManager.current().resetQueue();
         playerToTeam.clear();
         eliminatedThisMatch.clear();
         startBlockedSignature.clear();

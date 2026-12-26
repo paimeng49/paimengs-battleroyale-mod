@@ -2,7 +2,6 @@ package com.paimeng.battleroyale.client;
 
 import com.paimeng.battleroyale.map.GameWorldManager;
 import com.paimeng.battleroyale.map.LootPoint;
-import com.paimeng.battleroyale.map.MapManager;
 import com.mojang.blaze3d.systems.RenderSystem;
 import net.fabricmc.api.EnvType;
 import net.fabricmc.api.Environment;
@@ -52,6 +51,14 @@ public final class MapRenderer {
     // [BR-FLIGHT] 航线：白色粗线 + 黄色起点实心块 / 终点空心块。
     private static final int FLIGHT_LINE = 0xE6FFFFFF;
     private static final int FLIGHT_MARK = 0xFFFFD24A;
+    // [BR-AIRDROP-MAP] 空投航线专属配色：橙色线 + 浅橙端点块（与开场白线一眼区分）。
+    private static final int AIRDROP_LINE = 0xE6FF8A3D;
+    private static final int AIRDROP_MARK = 0xFFFFB347;
+    // [BR-AIRDROP-MARK] 空投落点标记（60 秒锚定）：黑描边盒 + 红底 + 金色 X 叉叉。
+    // 替代旧版“飞机实时位置橙点”——地图不再显示飞机在哪，只显示箱子会落在哪。
+    private static final int AIRDROP_MARKER_OUTLINE = 0xFF000000;
+    private static final int AIRDROP_MARKER_RED = 0xFFE23B3B;
+    private static final int AIRDROP_MARKER_GOLD = 0xFFFFD24A;
     /** 航线逐像素步进的上限：极端缩放时也不会超过这个 stamp 数（防卡顿）。 */
     private static final int MAX_FLIGHT_STEPS = 4096;
     // ---- [BR-ZONE] 模块四：毒圈图层（HUD 小地图 + 全屏地图共用同一套画法） ----
@@ -69,6 +76,13 @@ public final class MapRenderer {
     /** 虚线逐像素步进的 stamp 上限：超远指引自动放大步长（步长始终按屏幕像素算，不按方块）。 */
     private static final int ZONE_GUIDE_MAX_STEPS = 2048;
     /** 圆环线宽下限（屏幕像素）：缩得再小也保持 2px，远看是一条连贯的线。 */
+    /** [BR-REDZONE 模块三] 轰炸区红环：半透明正红（HUD / 全屏地图共用）。 */
+    private static final int RED_ZONE_RING = 0xB4FF3B3B;
+    /** 红环内部更淡的红色填充（提示“这片都会炸”，0.18 alpha）。 */
+    private static final int RED_ZONE_FILL = 0x2EFF3B3B;
+    /** 轰炸区环带线宽（屏幕像素）：比毒圈环略粗，一眼可辨。 */
+    private static final double RED_ZONE_LINE_WIDTH = 3.0;
+
     private static final double ZONE_LINE_MIN_WIDTH = 2.0;
     /** 圆环线宽上限（屏幕像素）：大圈不必无限加粗。 */
     private static final double ZONE_LINE_MAX_WIDTH = 5.0;
@@ -77,11 +91,48 @@ public final class MapRenderer {
     private static final int HUD_EDGE = 8;
     /** HUD 视野：玩家周围 100x100 个世界方块。 */
     private static final int HUD_VIEW_BLOCKS = 100;
-    // ---- Tile 查找缓存（渲染只在客户端线程执行，无需同步） ----
-    private static String lookedUpMapId = "";
-    private static ClientMapCache.Meta lookedUpMeta;
+    private static final int HUD_FRAME = 0xFF59636B;
 
     private MapRenderer() {
+    }
+
+    // ==================== [BR-MAP-COLOR] 渲染状态防污染 ====================
+
+    /**
+     * [BR-MAP-COLOR] 画底图前强制把 GPU 状态复位成「全亮全彩 + 标准透明混合」。
+     *
+     * <p>症状：装 Iris / Sodium / ModernUI 等复杂环境后进图，小地图/全屏地图整幅
+     * 出现反色（负片）。逐层排查结论：
+     * <ul>
+     *   <li>像素通道没读错——1.20.1 的 {@code NativeImage#setPixelRGBA} 是裸小端
+     *       直写（{@code MemoryUtil.memPutInt}），{@code Format.RGBA} 即
+     *       {@code GL_RGBA(6408)}、偏移 R0/G8/B16/A24，服务端 ARGB 经
+     *       {@code MapBaseTexture.argbToRgba} 重排成 0xAABBGGRR 后内存正是
+     *       [R,G,B,A]，与上传格式一致（见该类注释）；</li>
+     *   <li>着色器也没走错——{@code GuiGraphics.blit} 的非图集路径用的是
+     *       {@code GameRenderer::getPositionTexShader}（GUI 专用 position_tex），
+     *       不是 rendertype_translucent；</li>
+     *   <li>但 1.20.1 原版 {@code GuiGraphics.blit / innerBlit} 只重设 shader 和
+     *       纹理绑定，<b>不会</b>重设 ShaderColor 乘子、混合函数与 ColorMask。
+     *       光影或 UI 模组把混合函数留在 difference / exclusion 一类
+     *       （{@code GL_ONE_MINUS_DST_COLOR} 等）、把 ShaderColor / ColorMask
+     *       改成非白名单值之后，同一帧里 blit 出来的底图就是真正的负片观。</li>
+     * </ul>
+     * 所以这里在每次底图 blit 前把这四项全部复位；退出地图渲染时（finally）
+     * 再把场景恢复成 HUD 惯用的干净状态，别把坑留给下一个绘制者。
+     */
+    private static void resetGpuStateForBaseMap() {
+        RenderSystem.setShaderColor(1.0F, 1.0F, 1.0F, 1.0F);   // 去掉外部残留的颜色乘子/变暗
+        RenderSystem.colorMask(true, true, true, true);        // 通道写掩码全开（防单通道缺失）
+        RenderSystem.enableBlend();
+        RenderSystem.defaultBlendFunc();                       // src_alpha / one_minus_src_alpha
+    }
+
+    /** [BR-MAP-COLOR] 地图各层绘制结束：按原版 HUD 习惯收场（全白乘子、关闭混合）。 */
+    private static void restoreGpuStateAfterMap() {
+        RenderSystem.setShaderColor(1.0F, 1.0F, 1.0F, 1.0F);
+        RenderSystem.colorMask(true, true, true, true);
+        RenderSystem.disableBlend();
     }
 
     /** 底图元数据是否已就绪（至少收到过一个带数据的 Tile）。 */
@@ -136,6 +187,7 @@ public final class MapRenderer {
         Minecraft client = Minecraft.getInstance();
         int left = client.getWindow().getGuiScaledWidth() - HUD_SIZE - HUD_EDGE;
         int top = HUD_EDGE;
+        GuiDraw.fill(matrices, left - 1, top - 1, left + HUD_SIZE + 1, top + HUD_SIZE + 1, HUD_FRAME);
         GuiDraw.fill(matrices, left, top, left + HUD_SIZE, top + HUD_SIZE, MISSING_COLOR);
 
         ClientMapCache.Meta meta = currentMeta();
@@ -161,38 +213,53 @@ public final class MapRenderer {
             matrices.scale((float) zoom, (float) zoom, 1.0f);
             matrices.translate(-centerPx, -centerPz, 0.0);
 
-            // 底图：整幅纹理一次 blit，本地坐标 (0,0) 起、1 纹理像素 = 1 本地单位——
-            // 与全屏地图逐字节同一条路径，不再有任何整数取整的第二坐标系。
-            ResourceLocation texture = MapBaseTexture.currentTexture(meta);
-            if (texture != null) {
-                graphics.blit(texture, 0, 0, 0.0F, 0.0F,
-                        meta.imageWidth(), meta.imageHeight(),
-                        meta.imageWidth(), meta.imageHeight());
+            double half = HUD_SIZE / 2.0 / zoom;
+            int clipLeft = (int) Math.floor(centerPx - half);
+            int clipTop = (int) Math.floor(centerPz - half);
+            int clipRight = (int) Math.ceil(centerPx + half);
+            int clipBottom = (int) Math.ceil(centerPz + half);
+            drawBase(graphics, meta, clipLeft, clipTop, clipRight, clipBottom, zoom, false);
+            clipLeft = Math.max(0, clipLeft);
+            clipTop = Math.max(0, clipTop);
+            clipRight = Math.min(meta.imageWidth(), clipRight);
+            clipBottom = Math.min(meta.imageHeight(), clipBottom);
+            if (clipLeft >= clipRight || clipTop >= clipBottom) {
+                drawArrowAnchored(matrices, centerPx, centerPz, player.getYRot(), zoom);
+                return;
             }
-
-            // HUD 盒可视范围换算回底图像素，仅供各层做“整段剔除”预判。
-            int clip = (int) Math.ceil(HUD_SIZE / 2.0 / zoom) + 1;
-            int clipLeft = (int) Math.floor(centerPx) - clip;
-            int clipTop = (int) Math.floor(centerPz) - clip;
-            int clipSize = clip * 2;
+            int clipWidth = clipRight - clipLeft;
+            int clipHeight = clipBottom - clipTop;
 
             // 航线层：底图之上、物资点之下（不跳伞也能在小地图看到飞行线）。
             drawFlightLine(matrices, meta, 0.0, 0.0, 1.0, zoom,
-                    clipLeft, clipTop, clipSize, clipSize);
+                    clipLeft, clipTop, clipWidth, clipHeight);
             // [BR-ZONE] 模块四：毒圈层（蓝圈 / 白圈 / 圈外虚线），维度不匹配自动整层不画。
+            AssaultObjectiveRenderer.map(graphics, meta, zoom);
             drawZoneOverlay(matrices, meta, 0.0, 0.0, 1.0, zoom,
-                    clipLeft, clipTop, clipSize, clipSize);
+                    clipLeft, clipTop, clipWidth, clipHeight);
+            // [BR-REDZONE 模块三] 轰炸区红圈层：毒圈之上、物资点之下；维度不符整层不画。
+            drawRedZoneOverlay(matrices, meta, 0.0, 0.0, 1.0, zoom,
+                    clipLeft, clipTop, clipWidth, clipHeight);
             // 物资点画在底图之上、玩家箭头之下（箭头永远最上层不被遮挡）。
             drawLootPoints(matrices, meta, 0.0, 0.0, 1.0, zoom,
-                    clipLeft, clipTop, clipSize, clipSize);
+                    clipLeft, clipTop, clipWidth, clipHeight);
             // [BR-MINIMAP] 队友图标层：视野内精确位置、视野外按方位角贴边。
-            double hudHalf = HUD_SIZE / 2.0 / zoom;
-            drawTeammateIcons(matrices, meta, centerPx, centerPz, hudHalf, hudHalf, zoom);
+            drawTeammateIcons(matrices, meta,
+                    (clipLeft + clipRight) / 2.0, (clipTop + clipBottom) / 2.0,
+                    clipWidth / 2.0, clipHeight / 2.0, zoom);
+            // [BR-AIRDROP-MARK] 空投落点标记层（60 秒锚定）：物资点之上、箭头之下。
+            drawAirdropMarkers(matrices, meta, 0.0, 0.0, 1.0, zoom,
+                    clipLeft, clipTop, clipWidth, clipHeight);
+            // [BR-MAP-PING] 标点层：自己和队友的 V 键 / 地图点击标点。
+            drawPingMarkers(matrices, meta, 0.0, 0.0, 1.0, zoom,
+                    clipLeft, clipTop, clipWidth, clipHeight);
             // 玩家箭头：锚点 = 玩家所在底图像素（矩阵保证贴着玩家地图位置），尺寸屏幕恒定。
             drawArrowAnchored(matrices, centerPx, centerPz, player.getYRot(), zoom);
         } finally {
             matrices.popPose();
             RenderSystem.disableScissor();
+            // [BR-MAP-COLOR] 收场恢复干净状态，不把复位负担留给别的 HUD 绘制者。
+            restoreGpuStateAfterMap();
         }
     }
 
@@ -241,25 +308,27 @@ public final class MapRenderer {
             matrices.scale((float) zoom, (float) zoom, 1.0f);
             matrices.translate(-meta.imageWidth() / 2.0, -meta.imageHeight() / 2.0, 0.0);
 
-            // 底图：整幅纹理一次 blit，本地坐标 (0,0) 起、1 纹理像素 = 1 本地单位。
-            ResourceLocation texture = MapBaseTexture.currentTexture(meta);
-            if (texture != null) {
-                graphics.blit(texture, 0, 0, 0.0F, 0.0F,
-                        meta.imageWidth(), meta.imageHeight(),
-                        meta.imageWidth(), meta.imageHeight());
-            }
-
             // 区域矩形换算回本地地图像素，仅供各层做“整段剔除”预判。
             int clipLeft = (int) Math.floor((regionLeft - centerX - panX) / zoom + meta.imageWidth() / 2.0);
             int clipTop = (int) Math.floor((regionTop - centerY - panY) / zoom + meta.imageHeight() / 2.0);
             int clipRight = (int) Math.ceil((regionRight - centerX - panX) / zoom + meta.imageWidth() / 2.0);
             int clipBottom = (int) Math.ceil((regionBottom - centerY - panY) / zoom + meta.imageHeight() / 2.0);
 
+            drawBase(graphics, meta, clipLeft, clipTop, clipRight, clipBottom, zoom, true);
+            clipLeft = Math.max(0, clipLeft);
+            clipTop = Math.max(0, clipTop);
+            clipRight = Math.min(meta.imageWidth(), clipRight);
+            clipBottom = Math.min(meta.imageHeight(), clipBottom);
+            if (clipLeft >= clipRight || clipTop >= clipBottom) return;
             // 航线层：底图之上、物资点之下。
             drawFlightLine(matrices, meta, 0.0, 0.0, 1.0, zoom,
                     clipLeft, clipTop, clipRight - clipLeft, clipBottom - clipTop);
             // [BR-ZONE] 模块四：毒圈层与 HUD 小地图同一套画法（全屏地图上更好定位两个圈）。
+            AssaultObjectiveRenderer.map(graphics, meta, zoom);
             drawZoneOverlay(matrices, meta, 0.0, 0.0, 1.0, zoom,
+                    clipLeft, clipTop, clipRight - clipLeft, clipBottom - clipTop);
+            // [BR-REDZONE 模块三] 轰炸区红圈层：与小地图同一套画法、同一层序。
+            drawRedZoneOverlay(matrices, meta, 0.0, 0.0, 1.0, zoom,
                     clipLeft, clipTop, clipRight - clipLeft, clipBottom - clipTop);
             // 物资点层：底图之上、玩家箭头之下。
             drawLootPoints(matrices, meta, 0.0, 0.0, 1.0, zoom,
@@ -268,6 +337,12 @@ public final class MapRenderer {
             drawTeammateIcons(matrices, meta,
                     (clipLeft + clipRight) / 2.0, (clipTop + clipBottom) / 2.0,
                     (clipRight - clipLeft) / 2.0, (clipBottom - clipTop) / 2.0, zoom);
+            // [BR-AIRDROP-MARK] 空投落点标记层（60 秒锚定）：与 HUD 小地图同一套画法。
+            drawAirdropMarkers(matrices, meta, 0.0, 0.0, 1.0, zoom,
+                    clipLeft, clipTop, clipRight - clipLeft, clipBottom - clipTop);
+            // [BR-MAP-PING] 标点层：与 HUD 小地图同一套画法（统一矩阵内锚定底图像素）。
+            drawPingMarkers(matrices, meta, 0.0, 0.0, 1.0, zoom,
+                    clipLeft, clipTop, clipRight - clipLeft, clipBottom - clipTop);
 
             if (player != null) {
                 double step = Math.max(1, meta.step());
@@ -278,6 +353,8 @@ public final class MapRenderer {
         } finally {
             matrices.popPose();
             RenderSystem.disableScissor();
+            // [BR-MAP-COLOR] 收场恢复干净状态（同 HUD 小地图）。
+            restoreGpuStateAfterMap();
         }
     }
 
@@ -298,36 +375,18 @@ public final class MapRenderer {
         buffer.vertex(matrix, x, y, 0.0F).color(red, green, blue, alpha).endVertex();
     }
 
-    /** 当前对局地图的底图元数据（origin / step / 像素尺寸）。 */
-    private static ClientMapCache.Meta currentMeta() {
-        String mapId = effectiveMapId();
-        if (mapId.isEmpty()) {
-            lookedUpMapId = "";
-            lookedUpMeta = null;
-            return null;
+    private static void drawBase(GuiGraphics graphics, ClientMapCache.Meta meta,
+                                 int left, int top, int right, int bottom, double zoom, boolean fullscreen) {
+        resetGpuStateForBaseMap();
+        try {
+            ClientMapCache.draw(graphics, meta, left, top, right, bottom, zoom, fullscreen);
+        } finally {
+            restoreGpuStateAfterMap();
         }
-        if (!mapId.equals(lookedUpMapId) || lookedUpMeta == null) {
-            lookedUpMapId = mapId;
-            lookedUpMeta = ClientMapCache.meta(mapId);
-        }
-        return lookedUpMeta;
     }
 
-    /**
-     * 当前底图认定的权威地图 ID：物资点通道的 mapId 优先，
-     * 缺失 / 还没同步 / 查不到元数据时回退 Tile 包记录的 mapId——
-     * 两条通道的 id 理论上同源，但任何一次错位都不该让底图“凭空变黑”，
-     * 也不该连累队友图标层（[r143] 从 currentMeta 抽出共用，闸门与底图同源）。
-     */
-    private static String effectiveMapId() {
-        String mapId = ClientLootPointsState.mapId();
-        if (mapId == null || mapId.isEmpty() || ClientMapCache.meta(mapId) == null) {
-            String gameMapId = ClientMapCache.cachedMapId();
-            if (gameMapId != null && !gameMapId.isEmpty()) {
-                mapId = gameMapId;
-            }
-        }
-        return mapId == null ? "" : mapId;
+    private static ClientMapCache.Meta currentMeta() {
+        return ClientMapCache.currentMeta();
     }
 
     /**
@@ -349,13 +408,7 @@ public final class MapRenderer {
         if (dim == null) {
             return false;
         }
-        ResourceLocation value = dim.location();
-        if (!GameWorldManager.DIMENSION_NAMESPACE.equals(value.getNamespace())) {
-            return false;
-        }
-        String mapId = effectiveMapId();
-        return mapId.isEmpty()
-                || MapManager.safeId(mapId).toLowerCase().equals(value.getPath());
+        return GameWorldManager.isGameWorld(dim);
     }
 
     // ==================== 物资点 ====================
@@ -499,8 +552,7 @@ public final class MapRenderer {
         if (!teammateLayerVisible(client.level.dimension())) {
             return;
         }
-        java.util.Map<java.util.UUID, ClientTeammatePosState.Placement> placements =
-                ClientTeammatePosState.interpolatedPositions();
+        var placements = ClientTeammatePosState.snapshot();
         if (placements.isEmpty()) {
             return;
         }
@@ -514,18 +566,19 @@ public final class MapRenderer {
         }
         java.util.UUID selfId = client.player.getUUID();
         // 闪烁半拍：每帧算一次，全体倒地队友同步呼吸，不会各闪各的。
-        boolean blinkBright = ((System.currentTimeMillis() / 300L) & 1L) == 0L;
-        for (java.util.Map.Entry<java.util.UUID, ClientTeammatePosState.Placement> entry
-                : placements.entrySet()) {
+        long now = System.currentTimeMillis();
+        boolean blinkBright = ((now / 300L) & 1L) == 0L;
+        for (var entry : placements.entrySet()) {
             if (entry.getKey().equals(selfId)) {
                 continue;
             }
-            ClientTeammatePosState.Placement p = entry.getValue();
+            var p = entry.getValue();
             if (p.status() == com.paimeng.battleroyale.network.TeamSyncPayload.STATUS_ELIMINATED) {
                 continue; // 需求：观战时显示的是“存活队友”，淘汰的不占图标。
             }
-            double px = (p.x() - meta.originX()) / step;
-            double pz = (p.z() - meta.originZ()) / step;
+            double progress = ClientTeammatePosState.interpolation(p, now);
+            double px = (p.prevX() + (p.x() - p.prevX()) * progress - meta.originX()) / step;
+            double pz = (p.prevZ() + (p.z() - p.prevZ()) * progress - meta.originZ()) / step;
             double dx = px - centerX;
             double dy = pz - centerY;
             if (Math.abs(dx) > availX || Math.abs(dy) > availY) {
@@ -591,35 +644,56 @@ public final class MapRenderer {
         double y1 = originY + (ClientFlightState.endZ() - meta.originZ()) / step * scale;
         int clipRight = clipLeft + clipWidth;
         int clipBottom = clipTop + clipHeight;
+        // [BR-ROUTE-CLIP] 硬边界：底图矩形就是地图选区，航线一个像素都不许画到地图外面。
+        // 裁剪框 = 可视区 ∩ 地图矩形。4 屏幕像素的外扩余量（让小地图贴边不断线）只允许
+        // 用在「可视区那条边落在地图内部」的一侧；与地图边界重合的边余量恒为 0。
+        double mapLeft = 0.0, mapTop = 0.0;
+        double mapRight = meta.imageWidth(), mapBottom = meta.imageHeight();
+        double boxLeft = Math.max(clipLeft, mapLeft);
+        double boxTop = Math.max(clipTop, mapTop);
+        double boxRight = Math.min(clipRight, mapRight);
+        double boxBottom = Math.min(clipBottom, mapBottom);
+        if (boxRight <= boxLeft || boxBottom <= boxTop) {
+            return; // 可视区与地图完全不相交
+        }
         double margin = 4.0 * inv;
+        if (clipLeft > mapLeft) {
+            boxLeft -= margin;
+        }
+        if (clipTop > mapTop) {
+            boxTop -= margin;
+        }
+        if (clipRight < mapRight) {
+            boxRight += margin;
+        }
+        if (clipBottom < mapBottom) {
+            boxBottom += margin;
+        }
         // 包围盒先做整段剔除：航线不在视野里就一次 fill 都不发。
-        if (Math.max(x0, x1) + margin < clipLeft || Math.min(x0, x1) - margin > clipRight
-                || Math.max(y0, y1) + margin < clipTop || Math.min(y0, y1) - margin > clipBottom) {
+        if (Math.max(x0, x1) < boxLeft || Math.min(x0, x1) > boxRight
+                || Math.max(y0, y1) < boxTop || Math.min(y0, y1) > boxBottom) {
             return;
         }
-        // Liang–Barsky 参数裁剪：只步进裁剪区里的那一小段。
+        // Liang–Barsky 参数裁剪：只步进裁剪框里的那一小段。
         double dxAll = x1 - x0;
         double dyAll = y1 - y0;
         double tMin = 0.0;
         double tMax = 1.0;
-        double[] p = {-dxAll, dxAll, -dyAll, dyAll};
-        double[] q = {x0 - (clipLeft - margin), (clipRight + margin) - x0,
-                y0 - (clipTop - margin), (clipBottom + margin) - y0};
-        boolean inside = true;
-        for (int i = 0; i < 4 && inside; i++) {
-            if (Math.abs(p[i]) < 1e-9) {
-                inside = q[i] >= 0.0;
-            } else {
-                double t = q[i] / p[i];
-                if (p[i] < 0.0) {
-                    tMin = Math.max(tMin, t);
-                } else {
-                    tMax = Math.min(tMax, t);
-                }
-                inside = tMin <= tMax;
-            }
+        if (Math.abs(dxAll) < 1e-9) {
+            if (x0 < boxLeft || x0 > boxRight) return;
+        } else {
+            double a = (boxLeft - x0) / dxAll, b = (boxRight - x0) / dxAll;
+            tMin = Math.max(tMin, Math.min(a, b));
+            tMax = Math.min(tMax, Math.max(a, b));
         }
-        if (!inside || tMax <= tMin) {
+        if (Math.abs(dyAll) < 1e-9) {
+            if (y0 < boxTop || y0 > boxBottom) return;
+        } else {
+            double a = (boxTop - y0) / dyAll, b = (boxBottom - y0) / dyAll;
+            tMin = Math.max(tMin, Math.min(a, b));
+            tMax = Math.min(tMax, Math.max(a, b));
+        }
+        if (tMax <= tMin) {
             return;
         }
         x0 += dxAll * tMin;
@@ -632,26 +706,435 @@ public final class MapRenderer {
         double dx = (x1 - x0) / steps;
         double dy = (y1 - y0) / steps;
         // 线身：每步一个 3×3 屏幕像素 stamp。
+        // [BR-AIRDROP-MAP] 空投航线走专属橙色（含端点块），与开场白线一眼区分。
+        boolean airdropLine = ClientFlightState.isAirdropRoute();
+        int lineColor = airdropLine ? AIRDROP_LINE : FLIGHT_LINE;
+        int markColor = airdropLine ? AIRDROP_MARK : FLIGHT_MARK;
         float half = 1.5f * (float) inv;
         double px = x0;
         double py = y0;
         for (int i = 0; i <= steps; i++) {
-            GuiDraw.fillF(matrices, (float) px - half, (float) py - half,
-                    (float) px + half, (float) py + half, FLIGHT_LINE);
+            fillInMap(matrices, (float) px - half, (float) py - half,
+                    (float) px + half, (float) py + half, mapRight, mapBottom, lineColor);
             px += dx;
             py += dy;
         }
-        // 起点实心块 + 终点空心框（各 1 / 4 次 fill，标出飞行方向）。
+        // 起点实心块 + 终点空心框（各 1 / 4 次 fill，标出飞行方向），同样截断在地图内。
         float h = 3.5f * (float) inv;    // 半宽（屏幕 3.5 像素）
         float t = (float) inv;           // 空心框线厚（屏幕 1 像素）
-        GuiDraw.fillF(matrices, (float) x0 - h, (float) y0 - h, (float) x0 + h, (float) y0 + h, FLIGHT_MARK);
-        GuiDraw.fillF(matrices, (float) x1 - h, (float) y1 - h, (float) x1 + h, (float) y1 - h + t, FLIGHT_MARK);
-        GuiDraw.fillF(matrices, (float) x1 - h, (float) y1 + h - t, (float) x1 + h, (float) y1 + h, FLIGHT_MARK);
-        GuiDraw.fillF(matrices, (float) x1 - h, (float) y1 - h + t, (float) x1 - h + t, (float) y1 + h - t, FLIGHT_MARK);
-        GuiDraw.fillF(matrices, (float) x1 + h - t, (float) y1 - h + t, (float) x1 + h, (float) y1 + h - t, FLIGHT_MARK);
+        fillInMap(matrices, (float) x0 - h, (float) y0 - h, (float) x0 + h, (float) y0 + h,
+                mapRight, mapBottom, markColor);
+        fillInMap(matrices, (float) x1 - h, (float) y1 - h, (float) x1 + h, (float) y1 - h + t,
+                mapRight, mapBottom, markColor);
+        fillInMap(matrices, (float) x1 - h, (float) y1 + h - t, (float) x1 + h, (float) y1 + h,
+                mapRight, mapBottom, markColor);
+        fillInMap(matrices, (float) x1 - h, (float) y1 - h + t, (float) x1 - h + t, (float) y1 + h - t,
+                mapRight, mapBottom, markColor);
+        fillInMap(matrices, (float) x1 + h - t, (float) y1 - h + t, (float) x1 + h, (float) y1 + h - t,
+                mapRight, mapBottom, markColor);
+    }
+
+    /**
+     * [BR-ROUTE-CLIP] 在地图矩形内落一笔：与矩形求交，交出来的部分才画。
+     *
+     * <p>线段裁剪只保证 stamp 的<b>中心</b>在地图内，边缘 stamp 的半个方块、端点块的
+     * 大半截仍会探出地图。本方法把每一笔的矩形再硬截一次（零面积直接跳过），
+     * 从落笔这一步保证「航线绝不超出地图边界」。
+     */
+    private static void fillInMap(PoseStack matrices, float x1, float y1, float x2, float y2,
+                                  double mapRight, double mapBottom, int color) {
+        float nx1 = (float) Math.max(x1, 0.0);
+        float ny1 = (float) Math.max(y1, 0.0);
+        float nx2 = (float) Math.min(x2, mapRight);
+        float ny2 = (float) Math.min(y2, mapBottom);
+        if (!(nx2 > nx1) || !(ny2 > ny1)) {
+            return;
+        }
+        GuiDraw.fillF(matrices, nx1, ny1, nx2, ny2, color);
+    }
+
+    /**
+     * [BR-AIRDROP-MARK] 空投落点标记（HUD 小地图与全屏地图共用，60 秒锚定自毁）：
+     *
+     * <p>数据来源是 {@link ClientAirdropState}——服务端吐出空投实体的瞬间把精确
+     * 落点 X/Z 广播给全维度玩家（{@code airdrop_marker} 通道），客户端凭收包 tick
+     * 本地过期，超时 / 箱子被舔光销毁 / 对局结束都会让标记消失；渲染层只管画。
+     * 本层<b>不再画空投飞机的实时位置</b>（旧版调试橙点已整体删除）：
+     * 地图只回答“高级物资会落在哪”，不回答“飞机在哪”。
+     *
+     * <p>世界→底图像素换算与物资点 / 队友同一条公式
+     * （{@code px = (worldX - originX) / step}），锚定关系由外层统一矩阵保证，
+     * 随地图缩放拖拽；图标尺寸屏幕恒定（7 黑描边 / 5 红底 / 金色 X 叉叉）。
+     * 每一笔都过 {@link #fillInMap} 与地图矩形硬求交，外加调用方全局 scissor，
+     * 超出地图框一个像素都不落；包围盒完全在可视区外的标记整枚跳过。
+     * 全程只用自包含 {@link GuiDraw#fillF}，绝不碰共享 BufferBuilder。
+     */
+    private static void drawAirdropMarkers(PoseStack matrices, ClientMapCache.Meta meta, double originX,
+                                           double originY, double scale, double unitScale,
+                                           int clipLeft, int clipTop, int clipWidth, int clipHeight) {
+        var markers = ClientAirdropState.markers();
+        if (markers.isEmpty() || scale <= 0.0 || unitScale <= 0.0) {
+            return;
+        }
+        double inv = 1.0 / unitScale;
+        double step = Math.max(1, meta.step());
+        double mapRight = meta.imageWidth();
+        double mapBottom = meta.imageHeight();
+        int clipRight = clipLeft + clipWidth;
+        int clipBottom = clipTop + clipHeight;
+        // X 叉叉五个采样位（主副对角线共用中心格）：(-2,-2)…(2,2)，1 屏幕像素见方。
+        double half = 3.5 * inv;
+        long now = System.nanoTime();
+        for (ClientAirdropState.Marker marker : markers) {
+            if (marker.expired(now)) continue;
+            double px = (marker.x() - meta.originX()) / step;
+            double pz = (marker.z() - meta.originZ()) / step;
+            double x = originX + px * scale;
+            double y = originY + pz * scale;
+            if (!Double.isFinite(x) || !Double.isFinite(y)) {
+                continue; // 数据异常绝不让坐标进绘制管线
+            }
+            // 7 屏幕像素标记盒完全在可视区外：整枚跳过（等待期零开销）。
+            if (x + half <= clipLeft || x - half >= clipRight
+                    || y + half <= clipTop || y - half >= clipBottom) {
+                continue;
+            }
+            // 黑描边 7x7 + 红底 5x5（先大后小，后画的盖住先画的）。
+            fillInMap(matrices, (float) (x - half), (float) (y - half),
+                    (float) (x + half), (float) (y + half), mapRight, mapBottom, AIRDROP_MARKER_OUTLINE);
+            double inner = 2.5 * inv;
+            fillInMap(matrices, (float) (x - inner), (float) (y - inner),
+                    (float) (x + inner), (float) (y + inner), mapRight, mapBottom, AIRDROP_MARKER_RED);
+            // 金色 X 叉叉：两条对角线各 5 个 1 像素 stamp（中心格复用，共 9 笔）。
+            double stamp = 0.5 * inv;
+            for (int d = -2; d <= 2; d++) {
+                fillInMap(matrices, (float) (x + d * inv - stamp), (float) (y + d * inv - stamp),
+                        (float) (x + d * inv + stamp), (float) (y + d * inv + stamp),
+                        mapRight, mapBottom, AIRDROP_MARKER_GOLD);
+                if (d != 0) {
+                    fillInMap(matrices, (float) (x + d * inv - stamp), (float) (y - d * inv - stamp),
+                            (float) (x + d * inv + stamp), (float) (y - d * inv + stamp),
+                            mapRight, mapBottom, AIRDROP_MARKER_GOLD);
+                }
+            }
+        }
+    }
+
+    // ==================== [BR-MAP-PING] 标点图层 ====================
+
+    /** 自己标的点：金色空心菱形（需求指定白/金）。 */
+    private static final int PING_SELF_GOLD = 0xFFFFD24A;
+    /** 菱形描边黑（物资点 / 队友图标同风格，深浅底色上都醒目）。 */
+    private static final int PING_OUTLINE = 0xFF000000;
+    /** 队友 ENEMY 标点的中心红点（一眼分清"点"和"敌人"）。 */
+    private static final int PING_ENEMY_DOT = 0xFFFF4444;
+
+    /**
+     * [BR-MAP-PING] 标点渲染层（HUD 小地图与全屏地图共用，同物资点/队友图标的
+     * 单位化写法：位置走统一矩阵，尺寸屏幕恒定）。
+     *
+     * <p>数据源是 {@link ClientPingState#snapshot()}：同一条 V 键标点缓存，
+     * 生命周期完全跟随它——自己的 WAYPOINT 常驻；队友的标点（含 ENEMY 和 WAYPOINT）
+     * 10 秒后随 snapshot 剔除自动消失；同玩家重复标点由 R15 替换规则即时顶掉旧点。
+     *
+     * <p>视觉：自己的点 = 黑描边 + 金色空心菱形；队友的点 = 座号色实心菱形
+     * （黄/橙/蓝/绿，{@link TeamHudRenderer#colorOf}），敌人标点中心加红点。
+     * 世界→像素换算与物资点同一条公式，裁剪由调用方全局 scissor 负责，
+     * 本层只做包围盒剔除；全程自包含 {@link GuiDraw#fillF}，不碰共享 BufferBuilder。
+     */
+    private static void drawPingMarkers(PoseStack matrices, ClientMapCache.Meta meta, double originX,
+                                        double originY, double scale, double unitScale,
+                                        int clipLeft, int clipTop, int clipWidth, int clipHeight) {
+        Minecraft client = Minecraft.getInstance();
+        if (client.level == null || client.player == null || scale <= 0.0 || unitScale <= 0.0) {
+            return;
+        }
+        // 与队友图标层同闸：只在比赛维度画，回大厅不留鬼影标点。
+        if (!teammateLayerVisible(client.level.dimension())) {
+            return;
+        }
+        List<ClientPingState.Marker> markers = ClientPingState.snapshot();
+        if (markers.isEmpty()) {
+            return;
+        }
+        double inv = 1.0 / unitScale;
+        double step = Math.max(1, meta.step());
+        int clipRight = clipLeft + clipWidth;
+        int clipBottom = clipTop + clipHeight;
+        java.util.UUID selfId = client.player.getUUID();
+        for (ClientPingState.Marker marker : markers) {
+            double px = (marker.x() - meta.originX()) / step;
+            double pz = (marker.z() - meta.originZ()) / step;
+            double x = originX + px * scale;
+            double y = originY + pz * scale;
+            if (!Double.isFinite(x) || !Double.isFinite(y)) {
+                continue; // 数据异常绝不进绘制管线（同空投标记层）
+            }
+            double reach = 5.5 * inv;
+            if (x + reach <= clipLeft || x - reach >= clipRight
+                    || y + reach <= clipTop || y - reach >= clipBottom) {
+                continue; // 整枚菱形在可视区外：跳过不画
+            }
+            boolean own = selfId.equals(marker.initiatorUuid());
+            if (own) {
+                // 黑底环 + 金面环（金环比黑环细一点，露出一圈黑描边）：空心菱形。
+                diamondRing(matrices, x, y, 4.5, inv, 1.6, PING_OUTLINE);
+                diamondRing(matrices, x, y, 4.5, inv, 1.1, PING_SELF_GOLD);
+            } else {
+                // 实心菱形：黑底 4.5 屏幕像素 + 座号色 3.5 屏幕像素（同队友图标风格）。
+                int color = TeamHudRenderer.colorOf(marker.memberNumber());
+                diamondFilled(matrices, x, y, 4.5, inv, PING_OUTLINE);
+                diamondFilled(matrices, x, y, 3.5, inv, color);
+                if (marker.type() == com.paimeng.battleroyale.team.PingType.ENEMY) {
+                    diamondFilled(matrices, x, y, 1.4, inv, PING_ENEMY_DOT);
+                }
+            }
+        }
+    }
+
+    /** 扫描线实心菱形：radiusPx 为外接半径（屏幕像素），逐行铺满（行数恒定，成本有界）。 */
+    private static void diamondFilled(PoseStack matrices, double x, double y,
+                                      double radiusPx, double inv, int color) {
+        double r = radiusPx * inv;
+        if (!(r > 0.0) || !Double.isFinite(r)) {
+            return;
+        }
+        int rows = Math.max(3, (int) Math.ceil(radiusPx * 2.0));
+        double stepY = (2.0 * r) / rows;
+        for (int i = 0; i < rows; i++) {
+            double dy = -r + i * stepY;
+            double half = r - Math.abs(dy + stepY * 0.5);
+            if (half <= 0.0) {
+                continue;
+            }
+            GuiDraw.fillF(matrices, (float) (x - half), (float) (y + dy),
+                    (float) (x + half), (float) (y + dy + stepY), color);
+        }
+    }
+
+    /** 扫描线空心菱形环：左右边缘各一条 thickPx 宽的斜带，上下顶点自动收口。 */
+    private static void diamondRing(PoseStack matrices, double x, double y, double radiusPx,
+                                    double inv, double thickPx, int color) {
+        double r = radiusPx * inv;
+        double thick = thickPx * inv;
+        if (!(r > thick) || !(thick > 0.0) || !Double.isFinite(r)) {
+            return;
+        }
+        int rows = Math.max(3, (int) Math.ceil(radiusPx * 2.0));
+        double stepY = (2.0 * r) / rows;
+        for (int i = 0; i < rows; i++) {
+            double dy = -r + i * stepY;
+            double half = r - Math.abs(dy + stepY * 0.5);
+            if (half <= 0.0) {
+                continue;
+            }
+            if (half <= thick) {
+                // 上下顶点：整行横跨，菱形尖收口。
+                GuiDraw.fillF(matrices, (float) (x - half), (float) (y + dy),
+                        (float) (x + half), (float) (y + dy + stepY), color);
+            } else {
+                GuiDraw.fillF(matrices, (float) (x - half), (float) (y + dy),
+                        (float) (x - half + thick), (float) (y + dy + stepY), color);
+                GuiDraw.fillF(matrices, (float) (x + half - thick), (float) (y + dy),
+                        (float) (x + half), (float) (y + dy + stepY), color);
+            }
+        }
+    }
+
+    // ==================== [BR-MAP-PING] 屏幕 → 世界逆换算 ====================
+
+    /**
+     * 全屏地图：屏幕坐标 → 世界 X/Z。与 {@link #renderFullscreenMap} 严格互逆：
+     * <pre>
+     *   px = (screenX - centerX - panX) / zoom + imageW / 2   （底图像素）
+     *   worldX = originX + px * step
+     * </pre>
+     * 底图未就绪 / 变换非法时返回 null。
+     */
+    public static double[] fullscreenScreenToWorld(double screenX, double screenY,
+                                                   int regionLeft, int regionTop,
+                                                   int regionRight, int regionBottom,
+                                                   double zoom, double panX, double panY) {
+        ClientMapCache.Meta meta = currentMeta();
+        if (meta == null || meta.imageWidth() <= 0 || meta.imageHeight() <= 0
+                || !(zoom > 0.0) || !Double.isFinite(zoom)
+                || !Double.isFinite(panX) || !Double.isFinite(panY)) {
+            return null;
+        }
+        double centerX = regionLeft + (regionRight - regionLeft) / 2.0;
+        double centerY = regionTop + (regionBottom - regionTop) / 2.0;
+        double step = Math.max(1, meta.step());
+        double px = (screenX - centerX - panX) / zoom + meta.imageWidth() / 2.0;
+        double pz = (screenY - centerY - panY) / zoom + meta.imageHeight() / 2.0;
+        if (!Double.isFinite(px) || !Double.isFinite(pz)) {
+            return null;
+        }
+        return new double[]{meta.originX() + px * step, meta.originZ() + pz * step};
+    }
+
+    /**
+     * HUD 小地图：屏幕坐标 → 世界 X/Z。与 {@link #renderMinimap} 严格互逆
+     * （玩家固定在盒中心，1 屏幕像素 = 1 世界方块 ÷ step × step = 1:1 缩放链）。
+     * 底图未就绪或点落在盒外时返回 null。
+     */
+    public static double[] hudScreenToWorld(double screenX, double screenY) {
+        ClientMapCache.Meta meta = currentMeta();
+        if (meta == null || meta.imageWidth() <= 0 || meta.imageHeight() <= 0) {
+            return null;
+        }
+        Minecraft client = Minecraft.getInstance();
+        if (client.player == null) {
+            return null;
+        }
+        double zoom = (double) HUD_SIZE / HUD_VIEW_BLOCKS * meta.step();
+        if (!(zoom > 0.0) || !Double.isFinite(zoom)) {
+            return null;
+        }
+        int left = client.getWindow().getGuiScaledWidth() - HUD_SIZE - HUD_EDGE;
+        int top = HUD_EDGE;
+        double centerPx = (client.player.getX() - meta.originX()) / (double) Math.max(1, meta.step());
+        double centerPz = (client.player.getZ() - meta.originZ()) / (double) Math.max(1, meta.step());
+        double px = centerPx + (screenX - (left + HUD_SIZE / 2.0)) / zoom;
+        double pz = centerPz + (screenY - (top + HUD_SIZE / 2.0)) / zoom;
+        if (!Double.isFinite(px) || !Double.isFinite(pz)) {
+            return null;
+        }
+        double step = Math.max(1, meta.step());
+        return new double[]{meta.originX() + px * step, meta.originZ() + pz * step};
     }
 
     // ==================== [BR-ZONE] 毒圈图层（模块四） ====================
+
+    /**
+     * [BR-REDZONE 模块三] 轰炸区图层：红色半透明圆环 + 更淡的圆内填充。
+     *
+     * <p>世界→屏幕（底图像素）换算与毒圈层<b>同一条公式</b>
+     * （{@code pos = origin + (world - originInWorld) * pxPerBlock}），
+     * 环带用同款像素扫描（{@link #drawZoneCircle}，线宽固定 3 屏幕像素），
+     * 填充用 {@link #drawRedZoneFill}（外接正方形 ∩ 裁剪区内逐像素距离判定）。
+     *
+     * <p><b>裁剪</b>：与小地图 / 全屏地图的其它矢量层一样，只依赖调用方的
+     * 一层全局 scissor —— 红圈绝不越出 HUD 盒 / 地图区域；扫描范围先与
+     * 裁剪区求交、判定数有硬预算，超大圈视距剔除同毒圈层。
+     *
+     * <p><b>维度隔离</b>：入口先过 {@code ClientRedZoneState.visibleIn}，
+     * 主城 / 别的地图维度整层不画；本地过期自清（收包 tick + 剩余秒数）
+     * 保证轰炸结束后不留残圈。<b>绝不在 3D 世界生成任何屏障实体</b>——
+     * 本层是纯 GUI 绘制。
+     */
+    private static void drawRedZoneOverlay(PoseStack matrices, ClientMapCache.Meta meta, double originX,
+                                           double originY, double scale, double unitScale,
+                                           int clipLeft, int clipTop, int clipWidth, int clipHeight) {
+        Minecraft client = Minecraft.getInstance();
+        if (client.level == null || client.player == null || scale <= 0.0 || unitScale <= 0.0
+                || !ClientRedZoneState.visibleIn(client.level.dimension())) {
+            return;
+        }
+        double step = Math.max(1, meta.step());
+        double pxPerBlock = scale / step;
+        double inv = 1.0 / unitScale;
+        int clipRight = clipLeft + clipWidth;
+        int clipBottom = clipTop + clipHeight;
+        Matrix4f matrix = matrices.last().pose();
+        BufferBuilder buffer = Tesselator.getInstance().getBuilder();
+        RenderSystem.setShader(GameRenderer::getPositionColorShader);
+        RenderSystem.setShaderColor(1.0F, 1.0F, 1.0F, 1.0F);
+        RenderSystem.enableBlend();
+        RenderSystem.defaultBlendFunc();
+        buffer.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
+        try {
+            // 圆内淡红填充（先铺底），再叠正红环带（后画覆盖边缘，层次清楚）。
+            drawRedZoneFill(buffer, matrix, meta, originX, originY, pxPerBlock, unitScale,
+                    ClientRedZoneState.centerX(), ClientRedZoneState.centerZ(),
+                    ClientRedZoneState.radius(), clipLeft, clipTop, clipRight, clipBottom);
+            drawRedZoneRing(buffer, matrix, meta, originX, originY, pxPerBlock, inv, unitScale,
+                    ClientRedZoneState.centerX(), ClientRedZoneState.centerZ(),
+                    ClientRedZoneState.radius(), clipLeft, clipTop, clipRight, clipBottom);
+        } finally {
+            // 与毒圈层同款铁律：共享 buffer 必须闭合，异常也不留 building 状态。
+            if (buffer.building()) BufferUploader.drawWithShader(buffer.end());
+        }
+    }
+
+    /** 红环：像素扫描连续环带（复用 drawZoneCircle 的几何，线宽固定 3 屏幕像素）。 */
+    private static void drawRedZoneRing(BufferBuilder buffer, Matrix4f matrix, ClientMapCache.Meta meta,
+                                        double originX, double originY, double pxPerBlock,
+                                        double inv, double unitScale,
+                                        double worldX, double worldZ, double worldRadius,
+                                        int clipLeft, int clipTop, int clipRight, int clipBottom) {
+        double cx = originX + (worldX - meta.originX()) * pxPerBlock;
+        double cy = originY + (worldZ - meta.originZ()) * pxPerBlock;
+        double radiusDraw = worldRadius * pxPerBlock;
+        double radiusScreen = radiusDraw * unitScale;
+        if (radiusScreen < 0.5) {
+            return;
+        }
+        double halfBand = RED_ZONE_LINE_WIDTH * 0.5 * inv;
+        double outerR = radiusDraw + halfBand;
+        double outerSq = outerR * outerR;
+        double innerR = Math.max(0.0, radiusDraw - halfBand);
+        double innerSq = innerR * innerR;
+        // 超大圈视距剔除（同毒圈层）：四角是矩形上距圆心的最远点。
+        double farDx = Math.max(Math.abs(clipLeft - cx), Math.abs((clipRight - 1) - cx));
+        double farDy = Math.max(Math.abs(clipTop - cy), Math.abs((clipBottom - 1) - cy));
+        if (farDx * farDx + farDy * farDy < innerSq) {
+            return;
+        }
+        int minX = Math.max((int) Math.floor(cx - radiusDraw) - 2, clipLeft);
+        int maxX = Math.min((int) Math.ceil(cx + radiusDraw) + 2, clipRight - 1);
+        int minY = Math.max((int) Math.floor(cy - radiusDraw) - 2, clipTop);
+        int maxY = Math.min((int) Math.ceil(cy + radiusDraw) + 2, clipBottom - 1);
+        if (minX > maxX || minY > maxY) {
+            return;
+        }
+        int stepScreen = scanStep((int) Math.ceil((maxX - minX + 1) * unitScale),
+                (int) Math.ceil((maxY - minY + 1) * unitScale));
+        double step = Math.max(stepScreen * inv, 1e-6);
+        double band = Math.max(halfBand, step);
+        for (double y = minY; y <= maxY; y += step) {
+            double dy = y + step * 0.5 - cy;
+            double dySq = dy * dy;
+            if (dySq > outerSq) {
+                continue;
+            }
+            drawCircleRow(buffer, matrix, cx, dySq, radiusDraw + band,
+                    Math.max(0.0, radiusDraw - band), y, step, minX, maxX + 1, RED_ZONE_RING);
+        }
+    }
+
+    /** 圆内淡红填充：外接正方形 ∩ 裁剪区逐像素距离判定，预算与环带同一套 scanStep。 */
+    private static void drawRedZoneFill(BufferBuilder buffer, Matrix4f matrix, ClientMapCache.Meta meta,
+                                        double originX, double originY, double pxPerBlock, double unitScale,
+                                        double worldX, double worldZ, double worldRadius,
+                                        int clipLeft, int clipTop, int clipRight, int clipBottom) {
+        double cx = originX + (worldX - meta.originX()) * pxPerBlock;
+        double cy = originY + (worldZ - meta.originZ()) * pxPerBlock;
+        double radiusDraw = worldRadius * pxPerBlock;
+        if (radiusDraw * unitScale < 1.5) {
+            return;   // 屏幕半径不足 1.5 像素：填充没意义。
+        }
+        int minX = Math.max((int) Math.floor(cx - radiusDraw), clipLeft);
+        int maxX = Math.min((int) Math.ceil(cx + radiusDraw), clipRight - 1);
+        int minY = Math.max((int) Math.floor(cy - radiusDraw), clipTop);
+        int maxY = Math.min((int) Math.ceil(cy + radiusDraw), clipBottom - 1);
+        if (minX > maxX || minY > maxY) {
+            return;
+        }
+        // 填充对连续性不敏感（半透明铺底），扫描步距放宽到 2 屏幕像素起步。
+        int stepScreen = Math.max(2, scanStep((int) Math.ceil((maxX - minX + 1) * unitScale),
+                (int) Math.ceil((maxY - minY + 1) * unitScale)));
+        double step = Math.max(stepScreen / unitScale, 1e-6);
+        double rSq = radiusDraw * radiusDraw;
+        for (double y = minY; y <= maxY; y += step) {
+            double dy = y + step * 0.5 - cy;
+            double dySq = dy * dy;
+            if (dySq > rSq) {
+                continue;
+            }
+            drawCircleRow(buffer, matrix, cx, dySq, radiusDraw, 0.0,
+                    y, Math.min(step, clipBottom - y), minX, maxX + 1, RED_ZONE_FILL);
+        }
+    }
 
     /**
      * 画毒圈：蓝圈（实时边界）、白圈（下个安全区），玩家在<b>白圈</b>外时
@@ -701,7 +1184,11 @@ public final class MapRenderer {
         int clipBottom = clipTop + clipHeight;
         Matrix4f matrix = matrices.last().pose();
         BufferBuilder buffer = Tesselator.getInstance().getBuilder();
+        // [BR-MAP-COLOR] 批量层自带全套状态复位（底图后 Blend 已关，这里必须自己开回来）。
         RenderSystem.setShader(GameRenderer::getPositionColorShader);
+        RenderSystem.setShaderColor(1.0F, 1.0F, 1.0F, 1.0F);
+        RenderSystem.enableBlend();
+        RenderSystem.defaultBlendFunc();
         buffer.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
         try {
             // 蓝圈：实时边界（服务端同步的收缩起点圆，客户端按进度 lerp 后的值）。
@@ -787,13 +1274,28 @@ public final class MapRenderer {
             if (dySq > outerSq) {
                 continue; // 这一行整行在环带外（外接正方形的上下角区），跳过内层。
             }
-            for (double x = minX; x <= maxX; x += step) {
-                double dx = x + step * 0.5 - cx;
-                double distSq = dx * dx + dySq;
-                if (distSq >= innerSq && distSq <= outerSq) {
-                    putQuad(buffer, matrix, (float) x, (float) y, (float) step, (float) step, color);
-                }
-            }
+            drawCircleRow(buffer, matrix, cx, dySq, outerR, innerR,
+                    y, Math.min(step, clipBottom - y), minX, maxX + 1, color);
+        }
+    }
+
+    /** 每行只提交圆与裁剪区相交的 1～2 条横带，不逐像素扫描。 */
+    private static void drawCircleRow(BufferBuilder buffer, Matrix4f matrix, double cx, double dySq,
+                                      double outer, double inner, double y, double height,
+                                      int left, int right, int color) {
+        double outside = outer * outer - dySq;
+        if (outside <= 0.0 || height <= 0.0) return;
+        double span = Math.sqrt(outside);
+        double l = Math.max(left, cx - span), r = Math.min(right, cx + span);
+        if (r <= l) return;
+        double hole = inner * inner - dySq;
+        if (hole <= 0.0) {
+            putQuad(buffer, matrix, (float) l, (float) y, (float) (r - l), (float) height, color);
+        } else {
+            double gap = Math.sqrt(hole);
+            double end = Math.min(r, cx - gap), start = Math.max(l, cx + gap);
+            if (end > l) putQuad(buffer, matrix, (float) l, (float) y, (float) (end - l), (float) height, color);
+            if (r > start) putQuad(buffer, matrix, (float) start, (float) y, (float) (r - start), (float) height, color);
         }
     }
 
@@ -874,7 +1376,11 @@ public final class MapRenderer {
         float sin = (float) Math.sin(radians);
         Matrix4f matrix = matrices.last().pose();
         BufferBuilder buffer = Tesselator.getInstance().getBuilder();
+        // [BR-MAP-COLOR] 箭头层同样自带状态复位（历史写法只设 shader，Blend 靠上一个 fill 残留）。
         RenderSystem.setShader(GameRenderer::getPositionColorShader);
+        RenderSystem.setShaderColor(1.0F, 1.0F, 1.0F, 1.0F);
+        RenderSystem.enableBlend();
+        RenderSystem.defaultBlendFunc();
         try {
             buffer.begin(VertexFormat.Mode.TRIANGLES, DefaultVertexFormat.POSITION_COLOR);
             // 先大三角黑描边、后小三角白实心（同一批次里后画的覆盖先画的）。

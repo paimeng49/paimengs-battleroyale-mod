@@ -117,25 +117,11 @@ public final class ClientTeammatePosState {
      * 渲染线程取插值后的队友位姿列表。超过 2 倍包间隔没更新（掉包/传送冻结）
      * 就停止插值直接用最后收到的坐标，图标绝不“继续往墙外飘”。
      */
-    public static Map<UUID, Placement> interpolatedPositions() {
-        Map<UUID, Entry> source = byPlayer;
-        if (source.isEmpty()) {
-            return Map.of();
-        }
-        long now = System.currentTimeMillis();
-        Map<UUID, Placement> out = new HashMap<>(source.size() * 2);
-        for (Map.Entry<UUID, Entry> e : source.entrySet()) {
-            Entry entry = e.getValue();
-            double t = (now - entry.arrivedAtMillis()) / (double) PACKET_INTERVAL_MILLIS;
-            if (t < 0.0) {
-                t = 0.0;
-            } else if (t > 1.0) {
-                t = 1.0;
-            }
-            double x = entry.prevX() + (entry.x() - entry.prevX()) * t;
-            double z = entry.prevZ() + (entry.z() - entry.prevZ()) * t;
-            out.put(e.getKey(), new Placement(entry.seat(), x, z, entry.status()));
-        }
-        return out;
+    static Map<UUID, Entry> snapshot() {
+        return byPlayer;
+    }
+
+    static double interpolation(Entry entry, long now) {
+        return Math.max(0.0, Math.min(1.0, (now - entry.arrivedAtMillis()) / (double) PACKET_INTERVAL_MILLIS));
     }
 }

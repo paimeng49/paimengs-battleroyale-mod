@@ -1,4 +1,5 @@
 package com.paimeng.battleroyale.game;
+import com.paimeng.battleroyale.match.RoomManager;
 
 import com.paimeng.battleroyale.BattleRoyaleMod;
 import com.paimeng.battleroyale.event.EventBus;
@@ -24,9 +25,7 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.network.chat.Component;
-import net.minecraft.network.chat.Component;
 import net.minecraft.ChatFormatting;
-import net.minecraft.world.phys.Vec3;
 
 import java.util.HashMap;
 import java.util.HashSet;
@@ -34,17 +33,22 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 
-/** 服务端权威的击倒、救援、自救和淘汰状态机（独立击倒血量池版本）。 */
+/**
+ * 服务端权威的击倒 / 淘汰状态机（独立击倒血量池版本）。
+ *
+ * <p>[REVIVE-R246] 自救器读条与队友 Shift 救援已整体迁出到 {@link ReviveManager}
+ * （服务端 Tick 计时 + med_state 进度条同步）；本类只保留倒地血量池、衰减、
+ * 淘汰管线与同步包，救援进度通过 ReviveManager 查询后并入 {@code DownedSyncPayload}。
+ */
 public final class DownedManager {
-    public static final DownedManager INSTANCE = new DownedManager();
+    public static DownedManager current() { return RoomManager.service(DownedManager.class, DownedManager::new); }
     public static final int DOWNED_TICKS = 60 * 20;
+    /** 救援 / 自救总时长（tick），与 {@link ReviveManager#REVIVE_TICKS} 同值，同步包口径用。 */
     public static final int RESCUE_TICKS = 10 * 20;
     /** 独立击倒血量池的上限（与原版血量数值一致，都是 20）。 */
     public static final float DOWNED_HEALTH_MAX = 20.0f;
     /** 击倒基础衰减：每 tick 扣 20 / (60 * 20) ≈ 0.016667，60 秒从 20 掉到 0。 */
     private static final float DOWNED_DECAY_PER_TICK = DOWNED_HEALTH_MAX / (60.0f * 20.0f);
-    private static final double RESCUE_RADIUS_SQUARED = 4.0;
-    private static final double MAX_RESCUER_MOVE_SQUARED = 0.25;
     private static final boolean YSM_LOADED = FabricLoader.getInstance().isModLoaded("ysm");
 
     /** 独立击倒血量池：UUID → 剩余击倒血量。含该键即处于 DOWNED 状态。 */
@@ -55,10 +59,6 @@ public final class DownedManager {
     private final Map<UUID, Integer> downedTicks = new HashMap<>();
     /** 头顶名牌当前展示的击倒血量百分比：数值不变就不重发，避免每 tick 广播名字包。 */
     private final Map<UUID, Integer> shownPercent = new HashMap<>();
-    private final Map<UUID, Rescue> rescues = new HashMap<>();
-    /** 被救者 UUID → 当前救援者 UUID，用于向双方客户端同步救援状态。 */
-    private final Map<UUID, UUID> rescuerMap = new HashMap<>();
-    private final Map<UUID, SelfRescue> selfRescues = new HashMap<>();
     private final Set<UUID> eliminated = new HashSet<>();
 
     /**
@@ -75,7 +75,7 @@ public final class DownedManager {
     }
 
     public void reset(MinecraftServer server) {
-        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+        for (ServerPlayer player : RoomManager.players(server)) {
             if (isDowned(player.getUUID())) {
                 clearNameplate(player);
                 player.removeEffect(MobEffects.MOVEMENT_SLOWDOWN);
@@ -88,9 +88,7 @@ public final class DownedManager {
         downedAtMs.clear();
         downedTicks.clear();
         shownPercent.clear();
-        rescues.clear();
-        rescuerMap.clear();
-        selfRescues.clear();
+        ReviveManager.current().resetAll(); // [REVIVE-R246] 自救 / 救援会话一并收条
         eliminated.clear();
         lastCombatHits.clear();
     }
@@ -100,6 +98,11 @@ public final class DownedManager {
 
     public boolean isDowned(UUID id) {
         return downedHealthMap.containsKey(id);
+    }
+
+    /** [REVIVE-R246] 当前所有倒地玩家的 UUID 快照（ReviveManager 每 tick 扫描救援机会用）。 */
+    public Set<UUID> downedPlayerIds() {
+        return new HashSet<>(downedHealthMap.keySet());
     }
 
     /** [BR-MATCHTEAM] 是否已被本局淘汰（存活队伍数统计 / 胜负判定读取，成员静态编制不变）。 */
@@ -119,7 +122,7 @@ public final class DownedManager {
         DownedSync.broadcast(player.server, DownedSyncPayload.empty(id));
         // [BR-TEAMHUD] 状态切换当场重发本队快照：队友 HUD 立即把该成员恢复成正常显示
         // （救起、淘汰收尾、复活指令等所有走这里的变更都会联动）。
-        MatchTeamManager.INSTANCE.resyncStatusFor(id, player.server);
+        MatchTeamManager.current().resyncStatusFor(id, player.server);
     }
 
     /** 按 UUID 清除指定玩家的核心击倒状态；供淘汰、救起、自救和复活流程调用。 */
@@ -127,13 +130,11 @@ public final class DownedManager {
         if (playerId == null) return;
         downedHealthMap.remove(playerId);
         downedAtMs.remove(playerId);
-        rescuerMap.remove(playerId);
         downedTicks.remove(playerId);
         shownPercent.remove(playerId);
-        rescues.remove(playerId);
-        selfRescues.remove(playerId);
-        // 若救援者本人断线/复活，也不能让旧目标继续显示“正在被救援”。
-        rescuerMap.entrySet().removeIf(entry -> playerId.equals(entry.getValue()));
+        // [REVIVE-R246] 救援 / 自救会话已迁至 ReviveManager：涉及该玩家的一切
+        // （自救、当救援者、被救援）一并收条，双方进度条当场消失。
+        ReviveManager.current().abortAllFor(playerId);
     }
 
     /** 仅清除 transient 击倒 Map，不负责名称牌和网络包；淘汰等完整流程复用。 */
@@ -164,7 +165,7 @@ public final class DownedManager {
         DownedSync.broadcast(server, DownedSyncPayload.empty(id));
         // [BR-TEAMHUD][BR-RECONNECT] 掉线不等于淘汰：倒地标记已清，
         // 全队 HUD 把他恢复成正常显示（重连后按名册判定继续打还是观战）。
-        MatchTeamManager.INSTANCE.resyncStatusFor(id, server);
+        MatchTeamManager.current().resyncStatusFor(id, server);
     }
 
     /** 剩余击倒血量（0 ~ 20）；未处于击倒状态返回 -1。 */
@@ -175,7 +176,7 @@ public final class DownedManager {
 
     /** ALLOW_DEATH 回调：true 允许原版死亡，false 拦截并进入击倒。 */
     public boolean handleDeath(ServerPlayer player, DamageSource source) {
-        if (!GameManager.INSTANCE.isJoined(player.getGameProfile().getName()) || eliminated.contains(player.getUUID())) {
+        if (!GameManager.current().isJoined(player.getGameProfile().getName()) || eliminated.contains(player.getUUID())) {
             return true;
         }
         if (isDowned(player.getUUID())) {
@@ -205,7 +206,7 @@ public final class DownedManager {
         // [r-LEAVE] 先记最后玩家伤害（能通过 mixin 的队友免伤 / 热身无敌 / 航线无敌
         // 拦截到这里、且真的造成伤害的都算）：供 br leave / 断线判阵亡做击杀归因兜底。
         if (amount > 0.0f) {
-            ServerPlayer attacker = KillFeed.resolveKiller(player, source);
+            LivingEntity attacker = KillFeed.resolveKiller(player, source);
             if (attacker != null) {
                 lastCombatHits.put(id, new CombatHit(attacker.getUUID(), System.currentTimeMillis()));
             }
@@ -231,7 +232,7 @@ public final class DownedManager {
 
     public void tick(MinecraftServer server) {
         if (downedHealthMap.isEmpty()) return;
-        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+        for (ServerPlayer player : RoomManager.players(server)) {
             UUID id = player.getUUID();
             Float health = downedHealthMap.get(id);
             if (health == null) continue;
@@ -254,8 +255,8 @@ public final class DownedManager {
             }
             downedHealthMap.put(id, health);
             updateNameplate(player, health);
-            updateRescue(server, player);
-            updateSelfRescue(player);
+            // [REVIVE-R246] 救援 / 自救计时已迁至 ReviveManager（独立 END_SERVER_TICK 推进），
+            // 这里只做状态同步；sync() 通过 ReviveManager 查询救援进度并入 DownedSyncPayload。
             if (!downedHealthMap.containsKey(id)) continue;   // 本 tick 刚被救起 / 自救成功
             if (downedTicks.get(id) % 5 == 0) sync(server, player);
         }
@@ -265,7 +266,7 @@ public final class DownedManager {
     private float zoneDecayPerTick(ServerPlayer player) {
         // [BR-ZONE] 模块六：毒圈按维度独立——只查这名玩家所在维度的那一圈。
         // 倒地后被传送回主城 / 别的地图的玩家，runtimeAt 返回 null，天然不吃毒。
-        ZoneManager.ZoneRuntime zone = ZoneManager.INSTANCE.runtimeAt(player.level().dimension());
+        ZoneManager.ZoneRuntime zone = ZoneManager.current().runtimeAt(player.level().dimension());
         if (zone == null || !zone.phase().isActive()) return 0.0f;
         // [r148 TTK 模型] 倒地玩家走独立血量池（每 tick 浮点扣），口径和站立的完全一致：
         // 每秒伤害 = 玩家实际上限血量 / 当前阶段圈外淘汰秒数，再除以 20 就是每 tick 应扣的量
@@ -281,16 +282,17 @@ public final class DownedManager {
         downedHealthMap.put(id, DOWNED_HEALTH_MAX);
         downedAtMs.put(id, System.currentTimeMillis());
         downedTicks.put(id, 0);
-        rescues.remove(id);
-        rescuerMap.remove(id);
-        selfRescues.remove(id);
+        // [REVIVE-R246] 会话归属迁移到 ReviveManager：进倒地前把该玩家名下
+        // 残留的自救 / 救援会话全部收条（双端进度条不会挂残影）。
+        ReviveManager.current().abortAllFor(id);
         player.setHealth(DOWNED_HEALTH_MAX);
         player.hurtTime = 0;
         player.invulnerableTime = 0;
         if (!YSM_LOADED) player.setPose(Pose.SWIMMING);
         player.addEffect(new MobEffectInstance(MobEffects.MOVEMENT_SLOWDOWN, 40, 2, true, false, true));
         player.addEffect(new MobEffectInstance(MobEffects.WEAKNESS, 40, 1, true, false, true));
-        player.displayClientMessage(Component.literal("你被击倒了！等待队友救援或长按自救器，剩余 60 秒。"), true);
+        player.displayClientMessage(Component.literal(
+                "你被击倒了！等待队友按住 Shift 救援，或右键使用自救器，剩余 60 秒。"), true);
         updateNameplate(player, DOWNED_HEALTH_MAX);
         sync(player.server, player);
         // [BR-KILLFEED] 击倒播报改走事件总线：KillFeed 按观看者视角千人千面分发。
@@ -298,14 +300,14 @@ public final class DownedManager {
                 KillFeed.resolveKiller(player, source), player.server));
         checkTeamCollapse(player.server, player);
         // [BR-TEAMHUD] 倒地瞬间联动队伍 HUD：全队立刻把该成员画成深红"倒地"。
-        MatchTeamManager.INSTANCE.resyncStatusFor(id, player.server);
+        MatchTeamManager.current().resyncStatusFor(id, player.server);
     }
 
     private boolean hasLivingTeammate(ServerPlayer player) {
         // [BR-MATCHTEAM] 局内按 MatchTeam 座次表找队友；未开局自动回退大厅队。
-        for (UUID memberId : MatchTeamManager.INSTANCE.memberIdsIncludingSelf(player.getUUID())) {
+        for (UUID memberId : MatchTeamManager.current().memberIdsIncludingSelf(player.getUUID())) {
             if (memberId.equals(player.getUUID())) continue;
-            ServerPlayer teammate = player.server.getPlayerList().getPlayer(memberId);
+            ServerPlayer teammate = RoomManager.player(player.server, memberId);
             if (teammate != null && teammate.isAlive() && !isDowned(memberId) && !eliminated.contains(memberId)) return true;
         }
         return false;
@@ -318,84 +320,29 @@ public final class DownedManager {
         return false;
     }
 
-    private void updateRescue(MinecraftServer server, ServerPlayer downedPlayer) {
-        Rescue current = rescues.get(downedPlayer.getUUID());
-        if (current == null) {
-            for (ServerPlayer candidate : server.getPlayerList().getPlayers()) {
-                if (!candidate.getUUID().equals(downedPlayer.getUUID()) && candidate.isCrouching()
-                        && sameTeam(candidate, downedPlayer)
-                        && candidate.distanceToSqr(downedPlayer) <= RESCUE_RADIUS_SQUARED) {
-                    current = new Rescue(candidate.getUUID(), candidate.position(), downedPlayer.position());
-                    rescues.put(downedPlayer.getUUID(), current);
-                    rescuerMap.put(downedPlayer.getUUID(), candidate.getUUID());
-                    sync(server, downedPlayer);
-                    break;
-                }
-            }
-        }
-        ServerPlayer rescuer = current == null ? null : server.getPlayerList().getPlayer(current.rescuer);
-        if (rescuer == null || !rescuer.isCrouching() || !sameTeam(rescuer, downedPlayer)
-                || rescuer.distanceToSqr(downedPlayer) > RESCUE_RADIUS_SQUARED
-                || rescuer.distanceToSqr(current.startPos) > MAX_RESCUER_MOVE_SQUARED
-                || downedPlayer.distanceToSqr(current.targetPos) > RESCUE_RADIUS_SQUARED) {
-            rescues.remove(downedPlayer.getUUID());
-            rescuerMap.remove(downedPlayer.getUUID());
-            sync(server, downedPlayer);
-            return;
-        }
-        current.progress++;
-        if (current.progress >= RESCUE_TICKS) {
-            revive(downedPlayer, 10.0f);
-            rescues.remove(downedPlayer.getUUID());
-            rescuerMap.remove(downedPlayer.getUUID());
-            rescuer.displayClientMessage(Component.literal("救援成功。"), true);
-            downedPlayer.displayClientMessage(Component.literal("你已被队友救起。"), true);
-        }
-    }
-
-    private void updateSelfRescue(ServerPlayer player) {
-        SelfRescue current = selfRescues.get(player.getUUID());
-        boolean holding = player.isUsingItem() && player.getUseItem().is(ModItems.SELF_REVIVER) && hasSelfReviver(player);
-        if (!holding) {
-            selfRescues.remove(player.getUUID());
-            return;
-        }
-        if (current == null || player.distanceToSqr(current.startPos) > MAX_RESCUER_MOVE_SQUARED) {
-            selfRescues.remove(player.getUUID());
-            selfRescues.put(player.getUUID(), new SelfRescue(player.position()));
-            return;
-        }
-        current.progress++;
-        if (current.progress >= RESCUE_TICKS) {
-            consumeOne(player);
-            revive(player, 10.0f);
-            player.displayClientMessage(Component.literal("你使用自救器恢复了战斗能力。"), true);
-            selfRescues.remove(player.getUUID());
-        }
-    }
-
-    private void consumeOne(ServerPlayer player) {
-        if (!player.isCreative()) {
-            for (int i = 0; i < player.getInventory().getContainerSize(); i++) {
-                ItemStack stack = player.getInventory().getItem(i);
-                if (stack.is(ModItems.SELF_REVIVER)) {
-                    stack.shrink(1);
-                    return;
-                }
-            }
-        }
-    }
+    // [REVIVE-R246] 旧的 updateRescue / updateSelfRescue / consumeOne 已整体删除：
+    // 自救器与队友 Shift 救援的全部计时、打断、结算迁移到 ReviveManager，
+    // 进度通过 rescuerOf / rescueProgressOf 查询后并入 DownedSyncPayload。
 
     private boolean sameTeam(ServerPlayer a, ServerPlayer b) {
         // [BR-MATCHTEAM 模块四] 局内队友判定（救援、击杀播报染色、队伍坍缩）统一走
         // MatchTeamManager：比赛进行中认本局 MatchTeam，回大厅 / 未开局回退大厅队。
-        return MatchTeamManager.INSTANCE.isTeammate(a.getUUID(), b.getUUID());
+        return MatchTeamManager.current().isTeammate(a.getUUID(), b.getUUID());
     }
 
-    private void revive(ServerPlayer player, float health) {
-        clearPlayer(player);
+    /**
+     * [REVIVE-R246] 起身 / 复活统一入口：自救器读条走满、队友 Shift 救援走满、
+     * 管理员指令拉起都走这里。清倒地状态（含双方进度条收条）、恢复固定血量、
+     * 解除倒地减速 / 虚弱与爬行姿态——起身后移速立刻恢复原样。
+     */
+    public void revive(ServerPlayer player, float health) {
+        clearPlayer(player); // 内含广播清除包 + ReviveManager.abortAllFor + 队伍 HUD 重同步
         player.setHealth(health);
         player.invulnerableTime = 0;
+        player.hurtTime = 0;
+        player.removeEffect(MobEffects.MOVEMENT_SLOWDOWN);
+        player.removeEffect(MobEffects.WEAKNESS);
+        if (!YSM_LOADED) player.setPose(Pose.STANDING);
     }
 
     private void eliminate(ServerPlayer player, DamageSource source) {
@@ -414,7 +361,7 @@ public final class DownedManager {
         lastCombatHits.remove(id);
         clearNameplate(player);
         if (!YSM_LOADED) player.setPose(Pose.STANDING);
-        StatsManager.INSTANCE.onEliminated(player, source);
+        // 存活与击杀统计由 PlayerEliminatedEvent 订阅者统一更新，避免真人和人机口径分叉。
         // [BR-DEATHCHEST][r-fix3] 关键顺序：必须在切成旁观模式<b>之前</b>结算死亡箱。
         // DeathChestManager.eligible 会排除旁观 / 创造玩家（原版本来不掉装备），
         // 而旧逻辑先 onEliminated 切旁观、后 die()，导致 die 里的 Mixin 判定为旁观
@@ -464,8 +411,16 @@ public final class DownedManager {
      * @param voluntaryQuit true = 玩家在局内主动 br leave；false = 断线重连补判阵亡
      */
     public void eliminateForDesert(ServerPlayer player, boolean voluntaryQuit) {
+        if (com.paimeng.battleroyale.game.mode.AssaultMode.selected()) {
+            com.paimeng.battleroyale.game.mode.AssaultMode.onDeparture(player, !voluntaryQuit);
+            return;
+        }
+        if (com.paimeng.battleroyale.game.mode.TeamDeathmatch.selected()) {
+            com.paimeng.battleroyale.game.mode.TeamDeathmatch.removePlayer(player);
+            return; // 主动离场不计击杀、不生成骨灰盒；传送回大厅仍由原调用方处理。
+        }
         UUID id = player.getUUID();
-        if (eliminated.contains(id) || MatchTeamManager.INSTANCE.wasEliminatedThisMatch(id)) {
+        if (eliminated.contains(id) || MatchTeamManager.current().wasEliminatedThisMatch(id)) {
             return; // 已经正式结算过：绝不二次扣存活人数、二次发骨灰盒
         }
         // [r-LEAVE] 击杀归因：窗口期内最后玩家伤害来源优先，否则按环境/主动退出。
@@ -490,9 +445,9 @@ public final class DownedManager {
         player.removeAllEffects();
         SpeedBoostManager.remove(player);
         // 4) 跳伞途中退出：向同维度客户端收伞 + 归还零重力/无敌/飞行豁免（幂等）。
-        FlightManager.INSTANCE.handleDesert(player);
+        FlightManager.current().handleDesert(player);
         // 5) 存活人数 -1、击杀数结算（source.getEntity() = attacker 时 Kills 记给最后伤害者）。
-        StatsManager.INSTANCE.onEliminated(player, source);
+        // 统计由淘汰事件订阅者统一处理，真人与人机使用同一套口径。
         // 6) 全队覆灭级联：队友全倒地且无人能救时统一补淘汰（与被击杀同一实现）。
         checkTeamCollapse(player.server, player);
         // 7) 淘汰事件：主动退出走正常播报管线（desert=false、voluntaryQuit=true），
@@ -515,27 +470,27 @@ public final class DownedManager {
         if (victim.server == null) {
             return null;
         }
-        ServerPlayer attacker = victim.server.getPlayerList().getPlayer(hit.attackerId());
+        ServerPlayer attacker = RoomManager.player(victim.server, hit.attackerId());
         return attacker == null || attacker == victim || !attacker.isAlive() ? null : attacker;
     }
 
     private void checkTeamCollapse(MinecraftServer server, ServerPlayer changed) {
         // [BR-MATCHTEAM] 队伍坍缩（全队列覆则判该队淘汰）按本局 MatchTeam 编制统计。
         com.paimeng.battleroyale.team.MatchTeam matchTeam =
-                MatchTeamManager.INSTANCE.teamOf(changed.getUUID());
+                MatchTeamManager.current().teamOf(changed.getUUID());
         java.util.List<UUID> memberIds = matchTeam != null
                 ? matchTeam.memberIds() : lobbyMemberIds(server, changed);
         if (memberIds.isEmpty()) return;   // 大厅也没队：单人自生自灭
         boolean living = false;
         boolean hasReviver = false;
         for (UUID memberId : memberIds) {
-            ServerPlayer member = server.getPlayerList().getPlayer(memberId);
+            ServerPlayer member = RoomManager.player(server, memberId);
             if (member != null && !eliminated.contains(memberId) && !isDowned(memberId) && member.isAlive()) living = true;
             if (member != null && isDowned(memberId) && hasSelfReviver(member)) hasReviver = true;
         }
         if (!living && !hasReviver) {
             for (UUID memberId : memberIds) {
-                ServerPlayer member = server.getPlayerList().getPlayer(memberId);
+                ServerPlayer member = RoomManager.player(server, memberId);
                 if (member != null && isDowned(memberId)) eliminate(member, member.damageSources().generic(), true);
             }
         }
@@ -568,32 +523,16 @@ public final class DownedManager {
         player.setCustomNameVisible(false);
     }
 
-    /** 同步包：包含击倒血量、救援者 UUID、进度比例和剩余秒数。 */
+    /** 同步包：击倒血量 + 救援进度（进度源已迁至 {@link ReviveManager}，这里只做查询转发）。 */
     private void sync(MinecraftServer server, ServerPlayer player) {
         UUID id = player.getUUID();
         Float h = downedHealthMap.get(id);
         int leftTicks = h == null ? 0 : (int) Math.ceil(h / DOWNED_HEALTH_MAX * DOWNED_TICKS);
-        Rescue rescue = rescues.get(id);
-        SelfRescue self = selfRescues.get(id);
-        int progress = rescue == null ? (self == null ? 0 : self.progress) : rescue.progress;
-        UUID rescuerUuid = rescuerMap.get(id);
+        UUID rescuerUuid = ReviveManager.current().rescuerOf(id);
+        int progress = rescuerUuid == null ? 0 : ReviveManager.current().rescueProgressOf(id);
         float progressRatio = rescuerUuid == null ? 0.0f : Math.min(1.0f, progress / (float) RESCUE_TICKS);
         float remainingSeconds = rescuerUuid == null ? 0.0f : Math.max(0.0f, (RESCUE_TICKS - progress) / 20.0f);
         DownedSync.broadcast(server, new DownedSyncPayload(id, h != null, leftTicks, progress, RESCUE_TICKS,
                 h == null ? 0.0f : h, rescuerUuid, progressRatio, remainingSeconds, false));
-    }
-
-    private static final class Rescue {
-        private final UUID rescuer;
-        private final Vec3 startPos;
-        private final Vec3 targetPos;
-        private int progress;
-        private Rescue(UUID rescuer, Vec3 startPos, Vec3 targetPos) { this.rescuer = rescuer; this.startPos = startPos; this.targetPos = targetPos; }
-    }
-
-    private static final class SelfRescue {
-        private final Vec3 startPos;
-        private int progress;
-        private SelfRescue(Vec3 startPos) { this.startPos = startPos; }
     }
 }

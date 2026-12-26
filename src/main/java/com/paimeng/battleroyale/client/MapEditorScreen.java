@@ -1,1257 +1,710 @@
 package com.paimeng.battleroyale.client;
 
-import com.paimeng.battleroyale.map.ArchiveEntry;
-import com.paimeng.battleroyale.map.GameMap;
-import com.paimeng.battleroyale.map.LootPoint;
-import com.paimeng.battleroyale.map.ZonePhaseConfig;
+import com.paimeng.battleroyale.game.mode.BattleModeRegistry;
+import com.paimeng.battleroyale.map.*;
 import com.paimeng.battleroyale.network.MapEditorSync;
 import com.paimeng.battleroyale.network.MapListSync;
 import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.client.gui.components.*;
 import net.minecraft.client.gui.screens.Screen;
-import net.minecraft.client.gui.components.Button;
-import net.minecraft.client.gui.components.AbstractWidget;
-import net.minecraft.client.gui.components.EditBox;
-import com.mojang.blaze3d.systems.RenderSystem;
-import com.mojang.blaze3d.vertex.PoseStack;
 import net.minecraft.network.chat.Component;
 import net.minecraft.util.Mth;
+import java.util.*;
+import java.util.function.Supplier;
 
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
-
-/** 地图编辑器：副本内圈选，GUI 内命名、改物资点并保存。 */
+/** 各页只创建本页控件。输入草稿独立于控件寿命，切页、缩放与列表回推不清空编辑。 */
 public final class MapEditorScreen extends Screen {
-    private GameMap map;
-    private final List<ArchiveEntry> archives = new ArrayList<>();
-    private final List<GameMap> savedMaps = new ArrayList<>();
-    private final List<Button> enterButtons = new ArrayList<>();
-    private final List<Button> lootUpdateButtons = new ArrayList<>();
-    private final List<Button> lootDeleteButtons = new ArrayList<>();
-    private final List<Button> mapDeleteButtons = new ArrayList<>();
-    private final List<Button> mapEnterGameButtons = new ArrayList<>();
-    /** 详情面板「关联存档」选择框里的存档选项（每个 import 存档一个按钮）。 */
-    private final List<Button> archiveLinkButtons = new ArrayList<>();
-    private final List<EditBox> lootNames = new ArrayList<>();
-    private final List<EditBox> lootFonts = new ArrayList<>();
-    private final Map<AbstractWidget, Integer> originalYMap = new HashMap<>();
-    /**
-     * 右侧面板控件的「逻辑可见性」（由 {@link #refreshDetailWidgets()} 决定，
-     * 滚动裁剪 {@link #applyRightPanelClip()} 只在它基础上再隐藏滚出边界的控件，
-     * 不会把本就该显示的控件永久弄丢）。
-     */
-    private final Map<AbstractWidget, Boolean> logicalVisibleMap = new HashMap<>();
-    private final List<Integer> labelYs = new ArrayList<>();
-    private EditBox id, name;
-    /** [BR-FLIGHT-SPEED] 飞机飞行速度输入框（格/tick，0.5~20，详情面板专用）。 */
-    private EditBox flightSpeedField;
-    /** [BR-MATCHTEAM 模块一] 最大队伍数输入框（2~25，详情面板专用）。 */
-    private EditBox maxTeamsField;
-    /** [BR-MATCHTEAM 模块一] 每队最大人数输入框（1~4，详情面板专用）。 */
-    private EditBox maxTeamSizeField;
-    /** [BR-LOOT] 普通物资池、空投物资池与刷新上限配置（详情面板专用）。 */
-    private EditBox lootPoolField;
-    private EditBox airdropLootPoolField;
-    private EditBox maxLootBoxesField;
-    private EditBox maxAirdropsField;
-    private EditBox airdropStagesField;
-    private static final int LOOT_POOL_MAX_LEN = 16384;
-    private static final int LOOT_STAGE_MAX_LEN = 128;
-    private Button saveButton;
-    private Button cancelButton;
-    private Button selectionButton;
-    private Button clearSelectionButton;
-    /** 详情面板控件：点地图列表某一行后打开该地图的专属配置面板。 */
-    private Button backButton;
-    private Button detailEnterEditButton;
-    private Button detailEnterGameButton;
-    /** 详情面板「点击关联存档」/「更换关联存档」按钮，以及选择框里的刷新 / 收起按钮。 */
-    private Button detailLinkArchiveButton;
-    private Button archiveRefreshButton;
-    private Button archiveClosePickerButton;
-    /** 详情面板里是否展开存档选择框。 */
-    private boolean archivePickerOpen;
-    /** 详情面板有未保存的本地改动（改名 / 改物资点）：此时不让服务端的列表刷新覆盖面板内容。 */
-    private boolean detailDirty;
-    private boolean detailMode;
-    private int detailIndex = -1;
-    /** 打开面板时的 mapId：保存时用来判断是「编辑已有地图」还是「新建撞名」。 */
-    private String loadedMapId = "";
-    /** 详情面板右侧随滚动条移动的文字标签（与 detailLabelXs / detailLabelYs / detailLabelColors 平行）。 */
-    private final List<String> detailLabelTexts = new ArrayList<>();
-    private final List<Integer> detailLabelXs = new ArrayList<>();
-    private final List<Integer> detailLabelYs = new ArrayList<>();
-    private final List<Integer> detailLabelColors = new ArrayList<>();
-    private boolean managementTab;
-    private boolean confirmDelete;
-    private String deleteMapId = "";
-    private String notice = "";
-    private int mapListScroll;
-    private boolean requestedInitialData;
-    // ---- [BR-ZONE] 模块一：详情面板里的「毒圈设置」侧栏 ----
-    /** 毒圈面板是否展开（每个地图详情独立，进出详情面板都会收起重建）。 */
-    private boolean zonePanelOpen;
-    private Button zoneTitleButton;
-    private Button zoneAddButton;
-    private Button zoneSaveButton;
-    private Button zoneCollapseButton;
-    /** [r148 TTK 模型] 地图级圈外淘汰秒数（小数输入框）：阶段没单独配（填 0）时就用它。 */
-    private EditBox zoneGlobalTtk;
-    /** 四条输入框列（等待 / 缩圈 / 半径 / 淘汰秒，宽 40、列距 55）+ 删除按钮（宽 50、放不下自动换行），与 map.zonePhases 一一对应。 */
-    private final List<EditBox> zoneWaits = new ArrayList<>();
-    private final List<EditBox> zoneShrinks = new ArrayList<>();
-    private final List<EditBox> zoneRadii = new ArrayList<>();
-    private final List<EditBox> zoneTkts = new ArrayList<>();
-    private final List<Button> zoneDeleteButtons = new ArrayList<>();
-    // ---- [BR-ZONE] r114 自适应换行布局常量（严格按用户伪代码逐条对应） ----
-    /** 伪代码第 1 步：标题画完，currentY += 15 才到小标题行。 */
-    private static final int ZONE_TITLE_DROP = 15;
-    /** 伪代码第 2~4 步：输入框挂在各自小标题下方 +10 处。 */
-    private static final int ZONE_FIELD_DROP = 10;
-    /** 输入框宽度（伪代码固定 40）与列距（伪代码 currentX += 55）。 */
-    private static final int ZONE_FIELD_WIDTH = 40;
-    private static final int ZONE_COL_STEP = 55;
-    /** 伪代码第 5 步：删除按钮宽 50；X + 50 超过 maxRight 就换行。 */
-    private static final int ZONE_DELETE_WIDTH = 50;
-    /** 换行时 currentY += 30（按钮行高 20 + 10 缝，压不到上一行的输入框）。 */
-    private static final int ZONE_WRAP_DROP = 30;
-    /** 每阶段结尾 currentY += 60：块内最高内容（含换行）也留 ≥30 像素空白。 */
-    private static final int ZONE_BLOCK_ADVANCE = 60;
-    /** 阶段行的理想最大右边界 = startX + 275（四列 55 + 删除按钮 50）；再与面板实际右边缘取小。 */
-    private static final int ZONE_ROW_SPAN = 275;
-    /** 详情面板物资点同样一块一行：标题行 Y / 输入行 Y+22，块高 45，互不重叠。 */
-    private static final int LOOT_BLOCK_HEIGHT = 45;
-    /** 所有数值输入框的最大长度：放宽到 10 位，保证合理的秒数/半径不被误截；读取时仍有 clamp 兜底。 */
-    private static final int NUM_FIELD_MAX_LEN = 10;
-    private double rightPanelScrollOffset = 0.0;
-    private double rightPanelMaxScroll = 0.0;
-    private int rightPanelTop;
-    private int rightPanelBottom;
-    private int rightPanelX;
-    private int rightPanelWidth;
+    private enum Page {
+        INFO("基本信息"), AREA("选区存档"), TEAM("队伍人机"), ZONE("毒圈配置"),
+        LOOT("普通物资"), DROP("空投物资"), MODE("玩法选择"), POINT("物资点位");
+        final String title;
+        Page(String title) { this.title=title; }
+    }
+    private static final int WHITE=0xffedf5ff, MUTED=0xffa7bdd1, MINT=0xff63e5cb,
+            GOLD=0xffffcd84, RED=0xffff938c, PANEL=0xef101e2d, ROW=0xff1b3044;
+    private static final int TOP=38, POOL_LIMIT=16384;
+    private final List<GameMap> maps=new ArrayList<>();
+    private final List<ArchiveEntry> archives=new ArrayList<>();
+    private GameMap draft, detail;
+    private List<MapEditorSync.ModeOption> modes = List.of();
+
+    public void setModes(List<MapEditorSync.ModeOption> modes) {
+        this.modes = List.copyOf(modes);
+        if (detail != null && page == Page.MODE) refresh();
+    }
+    private final Map<String,String> draftText=new HashMap<>(), edits=new HashMap<>();
+    private final Map<Page,Integer> offsets=new EnumMap<>(Page.class);
+    private boolean management, requested, picker, dirty, zoneDirty, dragging;
+    private Page page=Page.INFO;
+    private String notice="", deleting;
+    private int left, x, w, y, bottom, scroll, maxScroll, listScroll, maxList, listEnd, listStep;
+    private record Label(int x,int y,int width,int color,Supplier<String> text) {}
+    private record Placed(AbstractWidget widget,int y) {}
+    private final List<Placed> body=new ArrayList<>(), list=new ArrayList<>();
+    private final List<Label> labels=new ArrayList<>();
+    private final List<int[]> bands=new ArrayList<>();
 
     public MapEditorScreen(GameMap map) {
         super(Component.literal("地图编辑器"));
-        this.map = map == null ? new GameMap() : map.copy();
-        this.loadedMapId = this.map.mapId == null ? "" : this.map.mapId;
+        draft=map==null ? new GameMap() : map.copy();
     }
-
-    public void setArchives(List<ArchiveEntry> entries) {
-        archives.clear();
-        if (entries != null) archives.addAll(entries);
-        if (minecraft != null && minecraft.screen == this) init();
+    private GameMap current() { return detail==null ? draft : detail; }
+    private boolean showsBattleRoyaleSettings() {
+        String modeId=current().effectiveModeId();
+        return BattleModeRegistry.CLASSIC.equals(modeId) || BattleModeRegistry.FROZEN.equals(modeId);
     }
-
-    public void setSavedMaps(List<GameMap> maps) {
-        savedMaps.clear();
-        if (maps != null) for (GameMap m : maps) if (m != null) savedMaps.add(m.copy());
-        // 详情面板打开且没有本地未保存改动时，用服务端刚推来的真实数据刷新面板：
-        // 「物资点（N 个）」和「源存档：xxx」都必须读自服务端内存对象，不是本地空壳。
-        if (detailMode && !detailDirty) {
-            reloadDetailFromList();
-        }
-        if (minecraft != null && minecraft.screen == this) init();
-    }
-
-    /** 按 mapId 在最新列表里找到这张地图的真实记录，替换详情面板当前的副本。 */
-    private void reloadDetailFromList() {
-        if (loadedMapId.isEmpty()) return;
-        for (int i = 0; i < savedMaps.size(); i++) {
-            GameMap g = savedMaps.get(i);
-            if (loadedMapId.equals(g.mapId)) {
-                map = g.copy();
-                detailIndex = i;
-                return;
-            }
-        }
-        // 列表里已经没有这张图（被删除了）：退回草稿面板，避免详情面板继续显示幽灵数据。
-        detailMode = false;
-        detailIndex = -1;
-        archivePickerOpen = false;
-        MapEditorSync.requestCurrentState();
-    }
-
-    public void setSelection(boolean present, int minX, int minZ, int maxX, int maxZ) {
-        if (detailMode) return; // 详情面板显示的是地图 JSON 里已存的选区，不被会话选区覆盖
-        if (present) {
-            map.minX = minX; map.minZ = minZ; map.maxX = maxX; map.maxZ = maxZ;
-            notice = "已填入当前选区";
-        } else notice = "当前没有完整选区";
-    }
-
-    public void setMap(GameMap updated) {
-        if (updated == null) return;
-        // 详情面板打开时忽略服务端草稿推送，避免正在配置的已存地图被编辑副本草稿覆盖。
-        if (detailMode) return;
-        map = updated.copy();
-        loadedMapId = map.mapId == null ? "" : map.mapId;
-        if (minecraft != null && minecraft.screen == this) init();
-    }
-
-    @Override
-    protected void init() {
-        clearWidgets();
-        enterButtons.clear(); lootUpdateButtons.clear(); lootDeleteButtons.clear(); mapDeleteButtons.clear();
-        mapEnterGameButtons.clear(); archiveLinkButtons.clear();
-        lootNames.clear(); lootFonts.clear(); originalYMap.clear(); logicalVisibleMap.clear();
-        zoneWaits.clear(); zoneShrinks.clear(); zoneRadii.clear(); zoneTkts.clear(); zoneDeleteButtons.clear();
-        rightPanelScrollOffset = Mth.clamp(rightPanelScrollOffset, 0.0, rightPanelMaxScroll);
-
-        id = addRight(field(0, 0, 120, map.mapId));
-        name = addRight(field(0, 0, 120, map.displayName));
-        name.setResponder(text -> { if (detailMode) detailDirty = true; });
-        // [BR-FLIGHT-SPEED] 飞机速度：只允许数字 + 一个小数点，读取时再夹进 0.5~20（防 0 防离谱值）。
-        flightSpeedField = addRight(decimalField(0, 0, 56, trimNumber(map.flightSpeed)));
-        flightSpeedField.setResponder(text -> { if (detailMode) detailDirty = true; });
-        // [BR-MATCHTEAM 模块一] 最大队伍数（2~25）/ 每队最大人数（1~4）：整数输入框，读取时夹回区间。
-        maxTeamsField = addRight(numField(0, 0, 40, String.valueOf(map.maxTeams)));
-        maxTeamsField.setResponder(text -> { if (detailMode) detailDirty = true; });
-        maxTeamSizeField = addRight(numField(0, 0, 40, String.valueOf(map.maxTeamSize)));
-        maxTeamSizeField.setResponder(text -> { if (detailMode) detailDirty = true; });
-        // [BR-LOOT] 长文本框保留完整物资池配置；面板本身可滚动，避免挤压其他设置。
-        lootPoolField = addRight(longField(0, 0, 120, map.lootPool,
-                "minecraft:iron_sword || minecraft:bow |and| minecraft:arrow 16"));
-        lootPoolField.setResponder(text -> { if (detailMode) detailDirty = true; });
-        airdropLootPoolField = addRight(longField(0, 0, 120, map.airdropLootPool,
-                "minecraft:diamond || minecraft:golden_apple"));
-        airdropLootPoolField.setResponder(text -> { if (detailMode) detailDirty = true; });
-        maxLootBoxesField = addRight(numField(0, 0, 56, String.valueOf(map.maxLootBoxes)));
-        maxLootBoxesField.setResponder(text -> { if (detailMode) detailDirty = true; });
-        maxAirdropsField = addRight(numField(0, 0, 56, String.valueOf(map.maxAirdrops)));
-        maxAirdropsField.setResponder(text -> { if (detailMode) detailDirty = true; });
-        airdropStagesField = addRight(longField(0, 0, 80, stagesText(map.airdropStages), "2,4"));
-        airdropStagesField.setResponder(text -> { if (detailMode) detailDirty = true; });
-        saveButton = addRight(Button.builder(Component.literal("保存"), b -> save()).pos(0, 0).size(70, 20).build());
-        cancelButton = addRight(Button.builder(Component.literal("取消"), b -> minecraft.setScreen(null)).pos(0, 0).size(70, 20).build());
-        selectionButton = addRight(Button.builder(Component.literal("使用当前选区"), b -> MapEditorSync.requestSelection()).pos(0, 0).size(90, 20).build());
-        clearSelectionButton = addRight(Button.builder(Component.literal("清空选区"), b -> {
-            MapEditorSync.clearSelection(); map.minX = map.minZ = map.maxX = map.maxZ = 0; notice = "已清空选区";
-        }).pos(0, 0).size(70, 20).build());
-        backButton = addRight(Button.builder(Component.literal("返回列表"), b -> exitDetail()).pos(0, 0).size(70, 20).build());
-        int detailButtonWidth = Math.max(120, width - (int) (width * .58f) - 16);
-        detailEnterEditButton = addRight(Button.builder(Component.literal("进入编辑副本去圈选"), b -> detailEnterEdit()).pos(0, 0).size(detailButtonWidth, 20).build());
-        detailEnterGameButton = addRight(Button.builder(Component.literal("进入游戏维度配物资"), b -> detailEnterGame()).pos(0, 0).size(detailButtonWidth, 20).build());
-        detailLinkArchiveButton = addRight(Button.builder(Component.literal("点击关联存档"), b -> toggleArchivePicker()).pos(0, 0).size(detailButtonWidth, 20).build());
-        archiveRefreshButton = addRight(Button.builder(Component.literal("刷新存档列表"), b -> { MapEditorSync.requestArchives(); notice = "正在重新扫描 config/battleroyale/import/ …"; }).pos(0, 0).size((detailButtonWidth - 8) / 2, 20).build());
-        archiveClosePickerButton = addRight(Button.builder(Component.literal("收起"), b -> { archivePickerOpen = false; init(); }).pos(0, 0).size((detailButtonWidth - 8) / 2, 20).build());
-
-        List<LootPoint> points = map.lootPoints == null ? List.of() : map.lootPoints;
-        for (int i = 0; i < points.size(); i++) {
-            final int index = i;
-            lootNames.add((EditBox) addRight(field(0, 0, 80, points.get(i).name())));
-            lootFonts.add((EditBox) addRight(numField(0, 0, 35, String.valueOf(points.get(i).fontSize()))));
-            lootUpdateButtons.add(addRight(Button.builder(Component.literal("更新"), b -> updateLoot(index)).pos(0, 0).size(42, 20).build()));
-            lootDeleteButtons.add(addRight(Button.builder(Component.literal("删除"), b -> {
-                if (detailMode) deleteLootLocal(index); else MapEditorSync.deleteLoot(index);
-            }).pos(0, 0).size(42, 20).build()));
-        }
-        // ---- [BR-ZONE] 模块一：毒圈设置侧栏的控件（行控件仅在详情面板 + 展开时创建） ----
-        int zoneButtonWidth = Math.max(120, width - (int) (width * .58f) - 16);
-        zoneTitleButton = addRight(Button.builder(Component.literal("毒圈设置"), b -> toggleZonePanel()).pos(0, 0).size(zoneButtonWidth, 20).build());
-        zoneAddButton = addRight(Button.builder(Component.literal("＋阶段"), b -> addZonePhase()).pos(0, 0).size(60, 20).build());
-        zoneSaveButton = addRight(Button.builder(Component.literal("保存毒圈"), b -> saveZonePanel()).pos(0, 0).size(80, 20).build());
-        // [r148 TTK 模型] 地图级圈外淘汰秒数：满血在圈外多少秒被毒死（支持小数，默认 250）。
-        zoneGlobalTtk = addRight(decimalField(0, 0, 60, trimNumber(map.zoneTtkSeconds)));
-        zoneCollapseButton = addRight(Button.builder(Component.literal("收起"), b -> toggleZonePanel()).pos(0, 0).size(44, 20).build());
-        if (detailMode && zonePanelOpen) {
-            List<ZonePhaseConfig> phases = map.zonePhases == null ? List.of() : map.zonePhases;
-            for (int i = 0; i < phases.size(); i++) {
-                final int index = i;
-                ZonePhaseConfig phase = phases.get(i);
-                // 三个整数输入框：宽度固定 40、列距 55（等待 / 缩圈 / 半径），全部限长 NUM_FIELD_MAX_LEN 位；
-                // 删除按钮宽 50，排版时超界自动换行（见 layoutZoneRow）。
-                // [r148] 新增阶段的淘汰秒在 addZonePhase 里按示例梯度自动给。
-                zoneWaits.add((EditBox) addRight(numField(0, 0, ZONE_FIELD_WIDTH, String.valueOf(phase.waitTime))));
-                zoneShrinks.add((EditBox) addRight(numField(0, 0, ZONE_FIELD_WIDTH, String.valueOf(phase.shrinkTime))));
-                zoneRadii.add((EditBox) addRight(numField(0, 0, ZONE_FIELD_WIDTH, trimNumber(phase.radius))));
-                // [r148 TTK 模型] 第四列：本阶段圈外淘汰秒数（小数输入，0 = 跟随上面的全局值）
-                zoneTkts.add((EditBox) addRight(decimalField(0, 0, ZONE_FIELD_WIDTH,
-                        trimNumber(phase.zoneTtkSeconds))));
-                zoneDeleteButtons.add(addRight(Button.builder(Component.literal("删除"), b -> deleteZonePhase(index)).pos(0, 0).size(ZONE_DELETE_WIDTH, 20).build()));
-            }
-        }
-        for (ArchiveEntry entry : archives) {
-            enterButtons.add(addRenderableWidget(Button.builder(Component.literal("进入副本"), b -> {
-                MapEditorSync.enterArchive(entry.name()); minecraft.setScreen(null);
-            }).pos(0, 0).size(80, 20).build()));
-        }
-        // 详情面板的存档选择框：每个 import 存档一个按钮，点了就把绝对路径写进这张地图。
-        for (ArchiveEntry entry : archives) {
-            final String archiveName = entry.name();
-            archiveLinkButtons.add(addRight(Button.builder(Component.literal(font.plainSubstrByWidth(archiveName,
-                            Math.max(60, width - (int) (width * .58f) - 44))), b -> pickArchive(archiveName)).pos(0, 0).size(Math.max(120, width - (int) (width * .58f) - 16), 20).build()));
-        }
-        for (GameMap saved : savedMaps) {
-            final String mapId = saved.mapId;
-            mapDeleteButtons.add(addRenderableWidget(Button.builder(Component.literal("删除"), b -> {
-                deleteMapId = mapId; confirmDelete = true;
-            }).pos(0, 0).size(50, 20).build()));
-            mapEnterGameButtons.add(addRenderableWidget(Button.builder(Component.literal("进入游戏维度"), b -> {
-                if (minecraft != null && minecraft.player != null && mapId != null && mapId.matches("[A-Za-z0-9_-]+")) {
-                    minecraft.getConnection().sendUnsignedCommand("paimengmods manager game enter " + mapId);
-                    minecraft.setScreen(null);
-                }
-            }).pos(0, 0).size(96, 20).build()));
-        }
-        layout();
-        if (!requestedInitialData) {
-            requestedInitialData = true;
-            MapEditorSync.requestArchives(); MapListSync.requestList(); MapEditorSync.requestCurrentState();
-        }
-    }
-
-    private EditBox field(int x, int y, int w, String value) {
-        EditBox f = new EditBox(font, x, y, Math.max(30, w), 20, Component.literal(""));
-        setFieldText(f, value);
-        return f;
-    }
-
-    /**
-     * 数值输入框：限长 NUM_FIELD_MAX_LEN 位。
-     * 关键顺序：必须先 setMaxLength 再写文本——1.18.2 原版的 setMaxLength
-     * 只把已有 text 截短，不会重置光标/选区/滚动偏移（firstCharacterIndex），
-     * 顺序反了就会残留越界光标，渲染输入框时 substring 直接崩溃
-     * （StringIndexOutOfBoundsException: begin 11, end 6, length 6）。
-     */
-    private EditBox numField(int x, int y, int w, String value) {
-        EditBox f = new EditBox(font, x, y, Math.max(30, w), 20, Component.literal(""));
-        f.setMaxLength(NUM_FIELD_MAX_LEN);
-        setFieldText(f, value);
-        return f;
-    }
-
-    /** 长文本输入框：用于物资池和阶段列表，允许空格、NBT 和分隔符。 */
-    private EditBox longField(int x, int y, int w, String value, String hint) {
-        EditBox f = new EditBox(font, x, y, Math.max(30, w), 20, Component.literal(""));
-        f.setMaxLength(hint.equals("2,4") ? LOOT_STAGE_MAX_LEN : LOOT_POOL_MAX_LEN);
-        setFieldText(f, value);
-        f.setHint(Component.literal(hint));
-        return f;
-    }
-
-    /**
-     * [BR-FLIGHT-SPEED] 小数输入框（飞机速度专用）：在 numField 的防崩溃顺序之上
-     * 再加一层 setTextPredicate 字符闸——逐字符只放行数字与小数点，并且全串最多
-     * 一个小数点（粘贴 "1.2.3" 也进不来）。负号 / 空格 / 字母一律拒绝，
-     * 从源头杜绝非数字文本进解析。
-     */
-    private EditBox decimalField(int x, int y, int w, String value) {
-        EditBox f = numField(x, y, w, value);
-        f.setFilter(s -> {
-            long dots = 0;
-            for (int i = 0; i < s.length(); i++) {
-                char c = s.charAt(i);
-                if (c == '.') {
-                    dots++;
-                } else if (c < '0' || c > '9') {
-                    return false; // 负号 / 空格 / 字母等一切非数字字符直接拒绝
-                }
-            }
-            // 全串只允许一个小数点：粘贴 "1.2.3" 或已有小数点再打 "." 都进不来
-            return dots <= 1 && (dots == 0 || !f.getValue().contains("."));
-        });
-        return f;
-    }
-
-    /** 安全写文本：空值兜底 + 截断到当前上限，写完立刻把光标和选区归位到文本末尾，杜绝残留越界下标。 */
-    private static void setFieldText(EditBox f, String value) {
-        f.setValue(value == null ? "" : value.trim()); // 原版 setText 会按当前 maxLength 截断输入串
-        int len = f.getValue().length();               // 以截断后的真实长度为准
-        f.setCursorPosition(len);                             // setCursor 内部把 selectionStart/End 夹回 [0, len]
-        f.setCursorPosition(len);
-        f.setHighlightPos(len);
-    }
-
-    private <T extends AbstractWidget> T addRight(T widget) {
-        addRenderableWidget(widget);
-        originalYMap.put(widget, 0);
-        return widget;
-    }
-
-    private void place(AbstractWidget widget, int x, int y) {
-        widget.setX(x);
-        originalYMap.put(widget, y);
-        widget.setY((int) Math.round(y - rightPanelScrollOffset));
-    }
-
-    private void layout() {
-        int split = (int) (width * .58f);
-        rightPanelX = split + 8;
-        rightPanelWidth = Math.max(120, width - rightPanelX - 8);
-        rightPanelTop = 28;
-        rightPanelBottom = height - 24;
-        int y = rightPanelTop + 10;
-        labelYs.clear();
-        detailLabelTexts.clear(); detailLabelXs.clear(); detailLabelYs.clear(); detailLabelColors.clear();
-
-        y = detailMode ? layoutDetail(y) : layoutEditor(y);
-
-        rightPanelMaxScroll = Math.max(0, y - rightPanelBottom);
-        rightPanelScrollOffset = Mth.clamp(rightPanelScrollOffset, 0.0, rightPanelMaxScroll);
-        for (Map.Entry<AbstractWidget, Integer> entry : originalYMap.entrySet()) {
-            entry.getKey().setY((int) Math.round(entry.getValue() - rightPanelScrollOffset));
-        }
-
-        int listTop = 62;
-        int archiveRowHeight = 50;
-        for (int i = 0; i < enterButtons.size(); i++) {
-            int rowY = listTop + i * archiveRowHeight - mapListScroll;
-            Button button = enterButtons.get(i);
-            button.setX(8);
-            button.setY(rowY + 22);
-            button.visible = !managementTab && rowY + archiveRowHeight >= listTop && rowY < height;
-        }
-        for (int i = 0; i < mapDeleteButtons.size(); i++) {
-            int rowY = listTop + i * 46 - mapListScroll;
-            Button button = mapDeleteButtons.get(i);
-            button.setX(split - 58);
-            button.setY(rowY + 10);
-            button.visible = managementTab && rowY + 40 >= listTop && rowY < height;
-        }
-        for (int i = 0; i < mapEnterGameButtons.size(); i++) {
-            int rowY = listTop + i * 46 - mapListScroll;
-            Button button = mapEnterGameButtons.get(i);
-            button.setX(split - 160);
-            button.setY(rowY + 10);
-            button.visible = managementTab && rowY + 40 >= listTop && rowY < height;
-        }
-        for (Button b : enterButtons) b.visible = !managementTab && b.visible;
-        for (Button b : mapDeleteButtons) b.visible = managementTab && b.visible;
-        for (Button b : mapEnterGameButtons) b.visible = managementTab && b.visible;
-        refreshDetailWidgets();
-        applyRightPanelClip();
-    }
-
-    /**
-     * 滚动裁剪（r113，杜绝控件越界）：右侧面板支持滚动，控件的屏幕 Y = 内容 Y − 滚动偏移；
-     * 这里再补一刀——逻辑可见但整块滚出面板上下边界的控件直接 {@code visible = false}，
-     * 既不画（原版控件不受 scissor 约束，不会盖住顶部标签页 / 底部提示行），
-     * 也不响应点击（滚出可视区的输入框不该还能被点到）。
-     */
-    private void applyRightPanelClip() {
-        double contentTop = rightPanelTop + rightPanelScrollOffset;
-        double contentBottom = rightPanelBottom + rightPanelScrollOffset;
-        for (Map.Entry<AbstractWidget, Integer> entry : originalYMap.entrySet()) {
-            AbstractWidget w = entry.getKey();
-            boolean logical = logicalVisibleMap.getOrDefault(w, true);
-            int contentY = entry.getValue();
-            w.visible = logical && contentY + w.getHeight() >= contentTop && contentY <= contentBottom;
-        }
-    }
-
-    /** 「地图添加」标签页的右侧面板（编辑副本草稿：选区工具 + 物资点）。返回最终 y。 */
-    private int layoutEditor(int y) {
-        int rowHeight = 20;
-        labelYs.add(y);
-        y += 12;
-        place(id, rightPanelX, y); y += rowHeight + 6;
-        labelYs.add(y);
-        y += 12;
-        place(name, rightPanelX, y); y += rowHeight + 6;
-        labelYs.add(y);
-        y += 12;
-        place(saveButton, rightPanelX, y);
-        y += rowHeight + 6;
-        place(cancelButton, rightPanelX + 76, y - 26);
-        place(selectionButton, rightPanelX, y);
-        y += rowHeight + 6;
-        place(clearSelectionButton, rightPanelX + 96, y - 26);
-        y += 6;
-        labelYs.add(y);
-        y += 12;
-
-        List<LootPoint> points = map.lootPoints == null ? List.of() : map.lootPoints;
-        for (int i = 0; i < points.size(); i++) {
-            layoutLootRow(i, y, 0);
-            y += 26;
-        }
-        labelYs.add(y);
-        y += 12;
-        return y;
-    }
-
-    /** 详情面板布局：mapId 展示、改名、选区、两个跳转按钮、物资点列表（带坐标）。返回最终 y。 */
-    private int layoutDetail(int y) {
-        detailLabel(y, "地图详情：" + (map.displayName == null || map.displayName.isBlank() ? map.mapId : map.displayName), 0xFFFFFFFF);
-        y += 12;
-        place(id, rightPanelX, y); y += 26;
-        detailLabel(y, "显示名称（改完点「保存配置」）", 0xFFFFFFFF);
-        y += 12;
-        place(name, rightPanelX, y); y += 26;
-        place(saveButton, rightPanelX, y);
-        place(backButton, rightPanelX + 76, y); y += 26;
-        detailLabel(y, "选区范围：X " + map.minX + " ~ " + map.maxX + "，Z " + map.minZ + " ~ " + map.maxZ, 0xFFFFFFAA);
-        y += 12;
-        String archive = archiveNameOf(map);
-        if (archive.isEmpty()) {
-            detailLabel(y, "源存档：未关联（圈选和生成地形都需要先关联存档）", 0xFFFF5555);
-        } else {
-            detailLabel(y, "源存档：" + archive, 0xFFAAFFAA);
-            y += 12;
-            detailLabel(y, "完整路径：" + abbreviatePath(map.sourceArchivePath), 0xFFAAAAAA);
-        }
-        y += 12;
-        // [BR-FLIGHT-SPEED] 飞机速度：标题行 + 输入框行 + 提示行，各占整行、互不重叠
-        // （沿用自适应换行那套垂直流式：一行一个元素，Y 逐段推进）。
-        detailLabel(y, "飞机速度（格/tick，0.5 ~ 20，默认 4）", 0xFFFFFFFF);
-        y += 12;
-        place(flightSpeedField, rightPanelX, y); y += 26;
-        detailLabel(y, "小图调慢、大图调快：4.0 = 80 格/秒，200 格航线约 2.5 秒飞完", 0xFFAAAAAA);
-        y += 14;
-        // [BR-MATCHTEAM 模块一] 开局门槛：最大队伍数（2~25）+ 每队最大人数（1~4），详情面板专用。
-        detailLabel(y, "本局最大队伍数（2 ~ 25，默认 25）", 0xFFFFFFFF);
-        y += 12;
-        place(maxTeamsField, rightPanelX, y); y += 26;
-        detailLabel(y, "每队最大人数（1 ~ 4，默认 4）", 0xFFFFFFFF);
-        y += 12;
-        place(maxTeamSizeField, rightPanelX, y); y += 26;
-        // [r149 DYNCAP 模块一] 动态人数上限提示：写死的「100 人」已删除，
-        // 上限 = 最大队伍数 × 每队最大人数，随两个输入框实时联动。
-        int capTeams = Mth.clamp(number(maxTeamsField, map.maxTeams),
-                GameMap.MIN_MAX_TEAMS, GameMap.MAX_MAX_TEAMS);
-        int capSize = Mth.clamp(number(maxTeamSizeField, map.maxTeamSize),
-                GameMap.MIN_MAX_TEAM_SIZE, GameMap.MAX_MAX_TEAM_SIZE);
-        detailLabel(y, "地图人数上限 = " + capTeams + " × " + capSize + " = "
-                + (capTeams * capSize) + " 人（等待区满员后拒绝进入）", 0xFFAAAAAA);
-        y += 14;
-        detailLabel(y, "独立队伍数凑满最大队伍数即自动开局；管理员可强制提前开", 0xFFAAAAAA);
-        y += 14;
-        // ---- [BR-LOOT] 物资刷新配置：长字符串完整保留，面板可滚动，不会遮挡其他设置 ----
-        detailLabel(y, "普通物资池（用 || 分组，|and| 绑定必须同刷的物品，末尾可写数量）", 0xFFFFFFFF);
-        y += 12;
-        int lootPoolWidth = Math.max(120, rightPanelWidth - 4);
-        lootPoolField.setWidth(lootPoolWidth);
-        place(lootPoolField, rightPanelX + 2, y); y += 26;
-        detailLabel(y, "空投物资池（语法同普通物资池）", 0xFFFFFFFF);
-        y += 12;
-        airdropLootPoolField.setWidth(lootPoolWidth);
-        place(airdropLootPoolField, rightPanelX + 2, y); y += 26;
-        detailLabel(y, "物资箱上限（1 ~ 10000，默认 300）", 0xFFFFFFFF);
-        y += 12;
-        place(maxLootBoxesField, rightPanelX + 2, y); y += 26;
-        detailLabel(y, "空投次数上限（0 ~ 20，默认 2）", 0xFFFFFFFF);
-        y += 12;
-        place(maxAirdropsField, rightPanelX + 2, y); y += 26;
-        detailLabel(y, "空投触发阶段（英文逗号分隔，如 2,4）", 0xFFFFFFFF);
-        y += 12;
-        int stageWidth = Math.min(220, Math.max(80, rightPanelWidth - 4));
-        airdropStagesField.setWidth(stageWidth);
-        place(airdropStagesField, rightPanelX + 2, y); y += 28;
-        detailLabel(y, "跳转（点了才会传送）：", 0xFFFFFFFF);
-        y += 12;
-        place(detailEnterEditButton, rightPanelX, y); y += 24;
-        place(detailLinkArchiveButton, rightPanelX, y); y += 26;
-        if (archivePickerOpen) {
-            detailLabel(y, "选择要关联的存档（config/battleroyale/import/）：", 0xFFFFFF55);
-            y += 12;
-            if (archiveLinkButtons.isEmpty()) {
-                detailLabel(y, "import 目录下没有可用存档：把存档 zip 或文件夹放进去后点「刷新存档列表」", 0xFFAAAAAA);
-                y += 14;
-            }
-            for (Button button : archiveLinkButtons) {
-                place(button, rightPanelX, y);
-                y += 22;
-            }
-            int pickerHalf = Math.max(60, (rightPanelWidth - 8) / 2);
-            place(archiveRefreshButton, rightPanelX, y);
-            place(archiveClosePickerButton, rightPanelX + pickerHalf + 8, y);
-            y += 26;
-        }
-        place(detailEnterGameButton, rightPanelX, y); y += 26;
-
-        // ---- [BR-ZONE] 模块一：毒圈设置侧栏（r114 自适应换行布局，按伪代码逐行实现） ----
-        place(zoneTitleButton, rightPanelX, y); y += 26;
-        if (detailMode && zonePanelOpen) {
-            int maxRadius = (int) Math.floor(zoneMaxRadius());
-            detailLabel(y, "每阶段：等待/缩圈 30~900 秒；半径 ≥0（上限 " + maxRadius
-                    + " = 选区短边一半）；淘汰秒 = 满血在圈外多少秒被毒死", 0xFFFFFFAA);
-            y += 12;
-            detailLabel(y, "淘汰秒按 每秒伤害=生命上限÷秒数 反推（血多扛得久）；阶段填 0 = 跟随全局", 0xFFAAAAAA);
-            y += 12;
-            // [r148] 全局圈外淘汰秒数：标签在上、小数输入框在下（跟随阶段行同款排版）。
-            detailLabel(y, "全局淘汰秒（阶段填 0 用它；默认 250 秒）", 0xFFEFEFEF);
-            place(zoneGlobalTtk, rightPanelX + 2, y + ZONE_FIELD_DROP);
-            y += 12 + ZONE_FIELD_DROP + 22;
-            detailLabel(y, "空列表 = 未自定义，开局用默认 6 阶段表（淘汰梯度 250→100 秒）", 0xFFAAAAAA);
-            y += 14;
-            if (zoneWaits.isEmpty()) {
-                detailLabel(y, "还没有阶段：点「＋阶段」加一条，改完点「保存毒圈」写进服务器", 0xFFAAAAAA);
-                y += 14;
-            }
-            // 阶段块：layoutZoneRow 内部按伪代码推进（标题 → +15 → 三列输入框各 +55 → 删除按钮
-            // 超出 maxRight 就换行到最左），并返回本块实际占用的行高（不换行 75 / 换行 105），
-            // 下一阶段从这个高度之后起排，块与块之间永远留 ≥30 像素空白。
-            int currentY = y;
-            for (int i = 0; i < zoneWaits.size(); i++) {
-                currentY += layoutZoneRow(i, currentY);
-            }
-            // 全局按钮行：放在最后一个阶段块下方再空 20 像素（currentY + 20），绝不与阶段区重叠。
-            int actionsY = currentY + 20;
-            int startX = rightPanelX + 2;
-            place(zoneAddButton, startX, actionsY);
-            place(zoneSaveButton, startX + 70, actionsY);
-            place(zoneCollapseButton, startX + 160, actionsY);
-            // 物资点列表起始 Y = 全局按钮行底部 + 6，盖不到上面的按钮。
-            y = actionsY + 26;
-        }
-
-        List<LootPoint> points = map.lootPoints == null ? List.of() : map.lootPoints;
-        detailLabel(y, "物资点（" + points.size() + " 个）", 0xFFFFFFFF);
-        y += 16;
-        // 物资点同样垂直流式：每个点独立占一块（标题行「物资点 N + 坐标」，下方才是输入行），互不重叠。
-        for (int i = 0; i < points.size(); i++) {
-            LootPoint p = points.get(i);
-            int blockTop = y;
-            int rowX = rightPanelX + 2;
-            detailLabelAt(rowX, blockTop, "物资点 " + (i + 1), 0xFFEFEFEF);
-            detailLabelAt(rowX + 66, blockTop,
-                    font.plainSubstrByWidth("坐标 (" + Math.round(p.x()) + ", " + Math.round(p.z()) + ")",
-                            Math.max(60, rightPanelWidth - 74)), 0xFFAAAAAA);
-            layoutLootRow(i, blockTop + 22, 0);
-            y += LOOT_BLOCK_HEIGHT;
-        }
-        return y;
-    }
-
-    /**
-     * 物资点一行的排版：字号框和「更新」「删除」按钮从面板右边缘倒推（靠右对齐），
-     * 名称输入框吃掉剩下的全部宽度，因此任何窗口宽度都不会把控件顶出屏幕。
-     * 只摆位置，不改这些控件的点击行为。
-     */
-    private void layoutLootRow(int index, int rowY, int leftInset) {
-        final int gap = 6;
-        int right = rightPanelX + rightPanelWidth;
-        int deleteX = right - 42;
-        int updateX = deleteX - gap - 42;
-        int fontX = updateX - gap - 35;
-        int nameX = rightPanelX + leftInset;
-        int nameWidth = Math.max(40, fontX - gap - nameX);
-        EditBox nameField = lootNames.get(index);
-        nameField.setWidth(nameWidth);
-        place(nameField, nameX, rowY);
-        place(lootFonts.get(index), fontX, rowY);
-        place(lootUpdateButtons.get(index), updateX, rowY);
-        place(lootDeleteButtons.get(index), deleteX, rowY);
-    }
-
-    private void detailLabel(int y, String text, int color) {
-        detailLabelAt(rightPanelX, y, text, color);
-    }
-
-    /** 带 X 偏移的详情标签（毒圈块里的小标题要和输入框列对齐）；随右侧面板一起滚动。 */
-    private void detailLabelAt(int x, int y, String text, int color) {
-        detailLabelTexts.add(text); detailLabelXs.add(x); detailLabelYs.add(y); detailLabelColors.add(color);
-    }
-
-    // ==================== [BR-ZONE] 模块一：毒圈设置侧栏 ====================
-
-    /**
-     * 毒圈单阶段的「自适应换行」块（r114，逐行对应需求给的伪代码）：
-     * <pre>
-     * currentX = startX;  drawText("阶段 N", currentX, currentY);   currentY += 15
-     * drawLabel("等待", currentX, currentY); drawField(currentX, currentY+10, 40, 20); currentX += 55
-     * drawLabel("缩圈", currentX, currentY); drawField(currentX, currentY+10, 40, 20); currentX += 55
-     * drawLabel("半径", currentX, currentY); drawField(currentX, currentY+10, 40, 20); currentX += 55
-     * if (currentX + 50 > maxRight) { currentX = startX; currentY += 30; }
-     * drawButton("删除", currentX, currentY+10, 50, 20)
-     * </pre>
-     * maxRight = min(startX + 220, 面板右边缘)：删除按钮既不超出 220 的内容宽，
-     * 也永远贴不出右侧面板；放不下就换行到下一行最左侧（X 重置为 startX）。
-     * 输入框 / 按钮高 20：不换行时块内容底部在 blockTop+45，块尾再 +60 → 下一阶段标题
-     * blockTop+75，留 30 像素空白；换行时按钮独占一行，块尾 +30 → 阶段间隔 105，同样留 30。
-     *
-     * @return 本阶段块实际占用的行高（不换行 75 / 换行 105），调用方按它推进 currentY
-     */
-    private int layoutZoneRow(int index, int blockTop) {
-        int startX = rightPanelX + 2;
-        int maxRight = Math.min(startX + ZONE_ROW_SPAN, rightPanelX + rightPanelWidth);
-        int currentX = startX;
-        int currentY = blockTop;
-
-        // 1. 标题「阶段 N」
-        detailLabelAt(currentX, currentY, "阶段 " + (index + 1), 0xFFEFEFEF);
-        currentY += ZONE_TITLE_DROP;
-
-        // 2. 等待（输入框宽 40，挂在小标题下方 +10）
-        detailLabelAt(currentX, currentY, "等待", 0xFFBBBBBB);
-        place(zoneWaits.get(index), currentX, currentY + ZONE_FIELD_DROP);
-        currentX += ZONE_COL_STEP;
-
-        // 3. 缩圈
-        detailLabelAt(currentX, currentY, "缩圈", 0xFFBBBBBB);
-        place(zoneShrinks.get(index), currentX, currentY + ZONE_FIELD_DROP);
-        currentX += ZONE_COL_STEP;
-
-        // 4. 半径
-        detailLabelAt(currentX, currentY, "半径", 0xFFBBBBBB);
-        place(zoneRadii.get(index), currentX, currentY + ZONE_FIELD_DROP);
-        currentX += ZONE_COL_STEP;
-
-        // [r148 TTK 模型] 4b. 淘汰秒（本阶段圈外满血淘汰时间，0 = 跟随全局）
-        detailLabelAt(currentX, currentY, "淘汰秒", 0xFFBBBBBB);
-        place(zoneTkts.get(index), currentX, currentY + ZONE_FIELD_DROP);
-        currentX += ZONE_COL_STEP;
-
-        // 5. 删除按钮（宽 50）：X + 50 超出 maxRight 就换行到最左侧
-        boolean wrapped = currentX + ZONE_DELETE_WIDTH > maxRight;
-        if (wrapped) {
-            currentX = startX;
-            currentY += ZONE_WRAP_DROP;
-        }
-        place(zoneDeleteButtons.get(index), currentX, currentY + ZONE_FIELD_DROP);
-
-        return ZONE_TITLE_DROP + (wrapped ? ZONE_WRAP_DROP : 0) + ZONE_BLOCK_ADVANCE;
-    }
-
-    /** 展开 / 收起毒圈面板（重建控件列表，沿用 archivePicker 的 toggle 模式）。 */
-    private void toggleZonePanel() {
-        if (!detailMode) return;
-        zonePanelOpen = !zonePanelOpen;
-        if (zonePanelOpen) notice = "改完点「保存毒圈」才会写入服务端";
-        init();
-    }
-
-    /** 半径硬限制上限：选区短边的一半（与服务端 ZonePlanner.Bounds.maxRadius 同一口径）。 */
-    private double zoneMaxRadius() {
-        int spanX = Math.abs(map.maxX - map.minX);
-        int spanZ = Math.abs(map.maxZ - map.minZ);
-        return Math.max(0.0, Math.min(spanX, spanZ) / 2.0);
-    }
-
-    /**
-     * 加一条阶段：默认值 = 90/60 秒，半径取上一阶段的 0.6 倍（首阶段 0.65 倍上限），
-     * [r148] 淘汰秒按示例梯度取（250 → 200 → … → 8，越界用最后一档）。
-     */
-    private void addZonePhase() {
-        if (map.zonePhases == null) map.zonePhases = new ArrayList<>();
-        if (map.zonePhases.size() >= ZonePhaseConfig.MAX_PHASES) {
-            notice = "最多 " + ZonePhaseConfig.MAX_PHASES + " 个阶段";
-            return;
-        }
-        double maxRadius = zoneMaxRadius();
-        double previous = map.zonePhases.isEmpty()
-                ? maxRadius : map.zonePhases.get(map.zonePhases.size() - 1).radius;
-        ZonePhaseConfig phase = new ZonePhaseConfig(
-                ZonePhaseConfig.MAX_SECONDS, ZonePhaseConfig.MIN_SECONDS * 2,
-                ZonePhaseConfig.clampRadius(previous * 0.6, maxRadius),
-                com.paimeng.battleroyale.zone.ZoneStages.defaultTtkAt(map.zonePhases.size()));
-        phase.clampIntoRange(maxRadius);
-        map.zonePhases.add(phase);
-        detailDirty = true;
-        notice = "已加第 " + map.zonePhases.size() + " 阶段，点「保存毒圈」写进服务器";
-        init();
-    }
-
-    /** 删一条阶段（只改本地副本，点保存才提交；空列表提交 = 恢复默认表）。 */
-    private void deleteZonePhase(int index) {
-        if (map.zonePhases == null || index < 0 || index >= map.zonePhases.size()) return;
-        map.zonePhases.remove(index);
-        detailDirty = true;
-        notice = "已删除一个阶段，点「保存毒圈」写进服务器";
-        init();
-    }
-
-    /** 提交整张阶段表：本地先夹硬限制，再走 map_editor_zone_save C2S，服务端落 JSON 后回推列表刷新。 */
-    private void saveZonePanel() {
-        if (!detailMode || map.zonePhases == null) return;
-        double maxRadius = zoneMaxRadius();
-        List<ZonePhaseConfig> updated = new ArrayList<>();
-        for (int i = 0; i < zoneWaits.size() && i < map.zonePhases.size(); i++) {
-            ZonePhaseConfig old = map.zonePhases.get(i);
-            // 读取兜底：等待/缩圈 Mth.clamp(val, 30, 900)；半径 Math.max(0, val)；
-            // [r148] 淘汰秒读第四列小数框（非法输入回退该阶段原值，0 = 跟随全局）。
-            int wait = Mth.clamp(number(zoneWaits.get(i), old.waitTime), 30, 900);
-            int shrink = Mth.clamp(number(zoneShrinks.get(i), old.shrinkTime), 30, 900);
-            double radius = Math.max(0.0, decimal(zoneRadii.get(i), old.radius));
-            double ttk = Math.max(0.0, decimal(zoneTkts.get(i), old.zoneTtkSeconds));
-            ZonePhaseConfig phase = new ZonePhaseConfig(wait, shrink, radius, ttk);
-            phase.clampIntoRange(maxRadius); // 再按选区短边一半夹上限（与服务端同口径）
-            updated.add(phase);
-        }
-        map.zonePhases = updated;
-        // [r148] 全局圈外淘汰秒数：非法输入 / 负数回退现值；0 也当非法（服务端 normalize 兜底下限 1 秒）。
-        double globalTtk = decimal(zoneGlobalTtk, map.zoneTtkSeconds);
-        if (!(globalTtk > 0.0)) {
-            globalTtk = map.zoneTtkSeconds;
-        }
-        map.zoneTtkSeconds = globalTtk;
-        detailDirty = false;
-        MapEditorSync.saveZonePhases(map.mapId, updated, globalTtk);
-        notice = "毒圈配置已发送：" + updated.size() + " 个阶段（服务端按选区落盘，稍后自动回填）";
-        init();
-    }
-
-    /** 浮点输入框解析（非法输入回退旧值）。 */
-    private double decimal(EditBox widget, double fallback) {
-        try {
-            return Double.parseDouble(widget.getValue().trim());
-        } catch (NumberFormatException e) {
-            return fallback;
-        }
-    }
-
-    /** 整数值不带 .0，浮点原样显示。 */
-    private static String trimNumber(double value) {
-        if (value == Math.rint(value) && !Double.isInfinite(value)) {
-            return String.valueOf((long) value);
-        }
-        return String.valueOf(value);
-    }
-
-    /** 按当前模式刷新右侧面板控件的可见性、文案和可编辑性。 */
-    private void refreshDetailWidgets() {
-        id.setEditable(!detailMode);
-        saveButton.setMessage(Component.literal(detailMode ? "保存配置" : "保存"));
-        cancelButton.visible = !detailMode;
-        selectionButton.visible = !detailMode;
-        clearSelectionButton.visible = !detailMode;
-        backButton.visible = detailMode;
-        flightSpeedField.visible = detailMode; // [BR-FLIGHT-SPEED] 只在详情面板出现（草稿面板不摆位）
-        maxTeamsField.visible = detailMode;    // [BR-MATCHTEAM] 同上
-        maxTeamSizeField.visible = detailMode; // [BR-MATCHTEAM] 同上
-        lootPoolField.visible = detailMode;
-        airdropLootPoolField.visible = detailMode;
-        maxLootBoxesField.visible = detailMode;
-        maxAirdropsField.visible = detailMode;
-        airdropStagesField.visible = detailMode;
-        detailEnterEditButton.visible = detailMode;
-        detailEnterGameButton.visible = detailMode;
-        detailLinkArchiveButton.visible = detailMode;
-        archiveRefreshButton.visible = detailMode && archivePickerOpen;
-        archiveClosePickerButton.visible = detailMode && archivePickerOpen;
-        for (Button button : archiveLinkButtons) button.visible = detailMode && archivePickerOpen;
-        // [BR-ZONE] 模块一：毒圈侧栏的可见性（行控件只在展开时创建，这里统一开关按钮组）。
-        int phaseCount = map.zonePhases == null ? 0 : map.zonePhases.size();
-        zoneTitleButton.visible = detailMode;
-        zoneTitleButton.setMessage(Component.literal(zonePanelOpen
-                ? "毒圈设置（" + phaseCount + " 个阶段）"
-                : "毒圈设置" + (phaseCount == 0 ? "（未配置：用默认表）" : "（" + phaseCount + " 个阶段）")));
-        boolean zoneControlsVisible = detailMode && zonePanelOpen;
-        zoneAddButton.visible = zoneControlsVisible;
-        zoneSaveButton.visible = zoneControlsVisible;
-        zoneCollapseButton.visible = zoneControlsVisible;
-        zoneAddButton.active = phaseCount < ZonePhaseConfig.MAX_PHASES;
-        for (EditBox widget : zoneWaits) widget.visible = zoneControlsVisible;
-        for (EditBox widget : zoneShrinks) widget.visible = zoneControlsVisible;
-        for (EditBox widget : zoneRadii) widget.visible = zoneControlsVisible;
-        for (Button button : zoneDeleteButtons) button.visible = zoneControlsVisible;
-        if (detailMode) {
-            String archive = archiveNameOf(map);
-            detailEnterEditButton.setMessage(Component.literal(font.plainSubstrByWidth(
-                    "进入编辑副本去圈选（存档：" + (archive.isEmpty() ? "未关联" : archive) + "）", detailButtonWidth())));
-            detailEnterEditButton.active = !archive.isEmpty();
-            detailEnterGameButton.setMessage(Component.literal(font.plainSubstrByWidth(
-                    "进入游戏维度配物资（mapId：" + map.mapId + "）", detailButtonWidth())));
-            detailLinkArchiveButton.setMessage(Component.literal(archive.isEmpty() ? "点击关联存档" : "更换关联存档"));
-        }
-        // 记录「逻辑可见性」快照：滚动裁剪只在这个基础上叠加，滚回来时控件会恢复显示。
-        for (Map.Entry<AbstractWidget, Integer> entry : originalYMap.entrySet()) {
-            logicalVisibleMap.put(entry.getKey(), entry.getKey().visible);
-        }
-    }
-
-    private int detailButtonWidth() {
-        return Math.max(60, width - (int) (width * .58f) - 28);
-    }
-
-    /** 展开 / 收起详情面板里的存档选择框，展开时顺便让服务端重新扫一遍 import 目录。 */
-    private void toggleArchivePicker() {
-        archivePickerOpen = !archivePickerOpen;
-        if (archivePickerOpen) {
-            MapEditorSync.requestArchives();
-            notice = "选择一个存档即可完成关联并自动保存";
-        }
-        init();
-    }
-
-    /** 选中某个存档：让服务端把它的绝对路径写进这张地图的 sourceArchivePath 并自动保存。 */
-    private void pickArchive(String archiveName) {
-        if (map.mapId == null || map.mapId.isBlank()) {
-            notice = "这张地图还没有 ID，无法关联存档";
-            return;
-        }
-        archivePickerOpen = false;
-        detailDirty = false;
-        // 绝对路径由服务端解析并写回 JSON；列表包推回来后面板自动显示真实的「源存档：xxx」。
-        notice = "已提交关联：存档 " + archiveName + "，正在写回地图配置…";
-        MapEditorSync.linkArchive(map.mapId, archiveName);
-        init();
-    }
-
-    /** 完整路径太长时截断，保证详情面板一行放得下。 */
-    private String abbreviatePath(String path) {
-        if (path == null || path.isBlank()) return "";
-        return font.plainSubstrByWidth(path.trim(), Math.max(60, rightPanelWidth - 70));
-    }
-
-    /** 从地图记录的源存档绝对路径里取目录名（即 /paimengmods manager enter 需要的 <存档名>）。 */
-    private static String archiveNameOf(GameMap g) {
-        String p = g == null ? null : g.sourceArchivePath;
-        if (p == null || p.isBlank()) return "";
-        String s = p.trim().replace('\\', '/');
-        while (s.length() > 1 && s.endsWith("/")) s = s.substring(0, s.length() - 1);
-        int idx = s.lastIndexOf('/');
-        return idx < 0 ? s : s.substring(idx + 1);
-    }
-
-    /** 点击地图列表某一行：打开详情面板，不发送任何传送指令。 */
-    private void openDetail(int i) {
-        detailIndex = i;
-        detailMode = true;
-        archivePickerOpen = false;
-        zonePanelOpen = false;
-        detailDirty = false;
-        map = savedMaps.get(i).copy();
-        loadedMapId = map.mapId == null ? "" : map.mapId;
-        notice = "";
-        rightPanelScrollOffset = 0;
-        init();
-    }
-
-    /** 详情面板「返回列表」：同时让服务端把编辑副本草稿推回来，右侧面板回到草稿状态。 */
-    private void exitDetail() {
-        detailMode = false;
-        detailIndex = -1;
-        archivePickerOpen = false;
-        zonePanelOpen = false;
-        detailDirty = false;
-        notice = "";
-        MapEditorSync.requestCurrentState();
-        init();
-    }
-
-    /** 按钮 A：执行 /paimengmods manager enter <存档名>，进编辑副本重新圈选。 */
-    private void detailEnterEdit() {
-        if (minecraft == null || minecraft.player == null) return;
-        String archive = archiveNameOf(map);
-        if (archive.isEmpty()) { notice = "这张地图没有关联源存档，无法进入编辑副本"; return; }
-        if (archive.matches("[A-Za-z0-9_]+")) {
-            minecraft.getConnection().sendUnsignedCommand("paimengmods manager enter " + archive);
-        } else {
-            // 存档名带命令解析不接受的字符（比如中文）时，走同名网络入口，服务端行为完全一致。
-            MapEditorSync.enterArchive(archive);
-        }
-        minecraft.setScreen(null);
-    }
-
-    /** 按钮 B：执行 /paimengmods manager game enter <mapId>，进游戏维度配物资。 */
-    private void detailEnterGame() {
-        if (minecraft == null || minecraft.player == null) return;
-        String mapId = map.mapId;
-        if (mapId == null || !mapId.matches("[A-Za-z0-9_-]+")) { notice = "地图ID 不合法，无法进入游戏维度"; return; }
-        minecraft.getConnection().sendUnsignedCommand("paimengmods manager game enter " + mapId);
-        minecraft.setScreen(null);
-    }
-
-    private void updateLoot(int i) {
-        if (map.lootPoints == null || i < 0 || i >= map.lootPoints.size()) return;
-        String newName = lootNames.get(i).getValue().trim();
-        int newFont = Mth.clamp(number(lootFonts.get(i), 12), 6, 32);
-
-        LootPoint p = map.lootPoints.get(i);
-        if (detailMode) {
-            // 详情面板：只在本地这份副本上改（换新对象，不动 savedMaps 里共享的 LootPoint），
-            // 点「保存配置」时整包写回地图 JSON，不走编辑副本草稿的 RENAME_LOOT 通道。
-            map.lootPoints.set(i, new LootPoint(p.x(), p.y(), p.z(),
-                    newName.isEmpty() ? p.name() : newName, newFont));
-            setFieldText(lootFonts.get(i), String.valueOf(newFont));
-            detailDirty = true;
-            notice = "物资点已修改，点「保存配置」写回地图";
-            return;
-        }
-
-        p.setName(newName);
-        p.setFontSize(newFont);
-        setFieldText(lootFonts.get(i), String.valueOf(newFont));
-
-        MapEditorSync.renameLoot(i, newName, newFont);
-        notice = "物资点已更新（字号 " + newFont + "）";
-    }
-
-    /** 详情面板里删除物资点：只改本地副本，保存配置才写回 JSON。 */
-    private void deleteLootLocal(int i) {
-        if (map.lootPoints == null || i < 0 || i >= map.lootPoints.size()) return;
-        map.lootPoints.remove(i);
-        detailDirty = true;
-        notice = "已删除一个物资点，点「保存配置」写回地图";
-        init();
-    }
-
-    private int number(EditBox f, int fallback) {
-        try { return Integer.parseInt(f.getValue().trim()); } catch (Exception e) { return fallback; }
-    }
-
-    /** 阶段列表转输入框文本；null / 空列表按默认 2,4 展示。 */
-    private static String stagesText(List<Integer> stages) {
-        if (stages == null || stages.isEmpty()) return "2,4";
-        List<String> values = new ArrayList<>();
-        for (Integer stage : stages) if (stage != null) values.add(String.valueOf(stage));
-        return String.join(",", values);
-    }
-
-    /** 解析逗号分隔的毒圈阶段，忽略非法项并按 1~12 阶段上限去重排序。 */
-    private List<Integer> parseAirdropStages(EditBox field, List<Integer> fallback) {
-        List<Integer> result = new ArrayList<>();
-        for (String raw : field.getValue().split("[,，;；/\\s]+")) {
-            String token = raw.trim();
-            if (token.isEmpty()) continue;
-            try {
-                int stage = Integer.parseInt(token);
-                if (stage >= 1 && stage <= ZonePhaseConfig.MAX_PHASES && !result.contains(stage)) {
-                    result.add(stage);
-                }
-            } catch (NumberFormatException ignored) {
-                // 单个非法阶段直接跳过，不让整个配置保存失败。
-            }
-        }
-        if (result.isEmpty()) {
-            return fallback == null ? new ArrayList<>(List.of(2, 4)) : new ArrayList<>(fallback);
-        }
-        result.sort(Integer::compareTo);
-        return result;
-    }
-
-    private void save() {
-        String mapId = id.getValue().trim();
-        if (!mapId.matches("[A-Za-z0-9_]+")) { notice = "地图ID只能使用字母、数字、下划线"; return; }
-        if (detailMode) {
-            // 详情面板保存：这张地图本来就存在于列表，ID 保持原样，属于合法更新。
-            if (!mapId.equals(loadedMapId)) { notice = "地图ID " + mapId + " 已存在，请更换其他ID！"; return; }
-            map.mapId = mapId; map.displayName = name.getValue().trim();
-            // [BR-FLIGHT-SPEED] 读取飞机速度：非法/空输入回退地图现值，合法值夹进 0.5~20。
-            // 随同毒圈、物资点、选区一起走 sendSave 整包发给服务端落盘。
-            map.flightSpeed = Mth.clamp(decimal(flightSpeedField, map.flightSpeed),
-                    GameMap.MIN_FLIGHT_SPEED, GameMap.MAX_FLIGHT_SPEED);
-            // [BR-MATCHTEAM 模块一] 读取队伍上限：空/非法回退现值，合法值夹进各自区间。
-            map.maxTeams = Mth.clamp(number(maxTeamsField, map.maxTeams),
-                    GameMap.MIN_MAX_TEAMS, GameMap.MAX_MAX_TEAMS);
-            map.maxTeamSize = Mth.clamp(number(maxTeamSizeField, map.maxTeamSize),
-                    GameMap.MIN_MAX_TEAM_SIZE, GameMap.MAX_MAX_TEAM_SIZE);
-            map.normalizeMatchLimits();
-            // [BR-LOOT] 物资刷新配置读取：非法数字回退现值；阶段非法文本不会覆盖当前配置。
-            map.lootPool = lootPoolField.getValue().trim();
-            map.airdropLootPool = airdropLootPoolField.getValue().trim();
-            map.maxLootBoxes = Mth.clamp(number(maxLootBoxesField, map.maxLootBoxes),
-                    GameMap.MIN_MAX_LOOT_BOXES, GameMap.MAX_MAX_LOOT_BOXES);
-            map.maxAirdrops = Mth.clamp(number(maxAirdropsField, map.maxAirdrops),
-                    GameMap.MIN_MAX_AIRDROPS, GameMap.MAX_MAX_AIRDROPS);
-            map.airdropStages = parseAirdropStages(airdropStagesField, map.airdropStages);
-            map.normalizeLootConfiguration();
-            // 服务端只把「显示名 / 源存档 / 飞机速度 / 物资点名字字号」合并到真实内存对象上再落盘，
-            // 选区、出生点、人数上限等仍以服务端原值为准，不会被这份副本覆盖。
-            MapEditorSync.sendSave(map, true);
-            detailDirty = false; // 保存后允许服务端回推的列表刷新面板
-            notice = "正在保存地图 " + mapId + " 的配置";
-            return;
-        }
-        // 防重名第一道闸（客户端前置检查）：新建地图时输入的 ID 已经在已保存列表里、
-        // 而且不是打开面板时装载的那张同 ID 地图 → 直接拦截，不发保存包、不覆盖 JSON。
-        if (isDuplicateNewMapId(mapId)) { notice = "地图ID " + mapId + " 已存在，请更换其他ID！"; return; }
-        if (map.minX == 0 && map.minZ == 0 && map.maxX == 0 && map.maxZ == 0) { notice = "请先使用当前选区"; return; }
-        map.mapId = mapId; map.displayName = name.getValue().trim();
-        map.normalizeFlightSpeed(); // [BR-FLIGHT-SPEED] 草稿路径没这个输入框，值从服务端原样往返，兜一道闸
-        map.normalizeMatchLimits(); // [BR-MATCHTEAM] 同上：草稿路径的队伍上限也过闸
-        MapEditorSync.sendSave(map, false); notice = "正在保存地图"; managementTab = true;
-    }
-
-    /** 输入的 ID 是否与另一张已保存地图撞名（打开面板时装载的那张不算撞名，那是编辑它本身）。 */
-    private boolean isDuplicateNewMapId(String mapId) {
-        if (mapId.equals(loadedMapId)) return false;
-        for (GameMap g : savedMaps) {
-            if (mapId.equals(g.mapId)) return true;
-        }
-        return false;
-    }
-
-    /**
-     * 文本框防崩溃核心闸（r113，逐条按 1.18.2 字节码核实过的修法）：
-     * 渲染任何 EditBox <b>之前</b>强制体检。原版 renderButton 里有一句
-     * 无保护的 {@code text.substring(firstCharacterIndex)}：光标 / 滚动下标一旦
-     * 超过实际文本长度，立刻 StringIndexOutOfBoundsException 崩游戏。
-     *
-     * <ul>
-     *   <li>{@code getCursor()}（字节码里就是 selectionStart）&gt; 文本长度 → 需求规定的
-     *       {@code setCursorToEnd()}：光标与选区起点归位到合法末尾；</li>
-     *   <li>再补一发 {@code setSelectionEnd(len)}——字节码显示 selecting=true（按住鼠标
-     *       框选中）时 setCursorToEnd 会跳过选区终点的修正，而 setSelectionEnd 内部会把
-     *       越界的 firstCharacterIndex（滚动偏移，崩溃那行 substring 的入参）当场夹回长度；</li>
-     *   <li>兜底：修完仍越界（内部下标整体坏掉）→ {@link #setFieldText} 整组重建。</li>
-     * </ul>
-     *
-     * <p>只在体检<b>不合格</b>时才动手：正常帧一个调用都不发，不会打扰用户打字和选区。
-     */
-    private static void guardTextField(EditBox f) {
-        if (f == null) {
-            return;
-        }
-        int len = f.getValue().length();
-        if (f.getCursorPosition() > len) {
-            f.moveCursorToEnd();
-            f.setHighlightPos(len);
-            if (f.getCursorPosition() > len) {
-                setFieldText(f, f.getValue());
-            }
-        }
-    }
-
-    /** 对本面板全部文本框做渲染前体检（越界的当场修好）。 */
-    private void guardAllTextFields() {
-        guardTextField(id);
-        guardTextField(name);
-        guardTextField(flightSpeedField); // [BR-FLIGHT-SPEED]
-        guardTextField(maxTeamsField);    // [BR-MATCHTEAM]
-        guardTextField(maxTeamSizeField); // [BR-MATCHTEAM]
-        guardTextField(lootPoolField);
-        guardTextField(airdropLootPoolField);
-        guardTextField(maxLootBoxesField);
-        guardTextField(maxAirdropsField);
-        guardTextField(airdropStagesField);
-        for (EditBox f : lootNames) guardTextField(f);
-        for (EditBox f : lootFonts) guardTextField(f);
-        for (EditBox f : zoneWaits) guardTextField(f);
-        for (EditBox f : zoneShrinks) guardTextField(f);
-        for (EditBox f : zoneRadii) guardTextField(f);
-    }
-
-    @Override
-    public void render(GuiGraphics graphics, int mouseX, int mouseY, float delta) {
-        PoseStack matrices = graphics.pose();
-        // 必须先于 super.render()（那才是真正画 EditBox 的地方）。
-        guardAllTextFields();
-        renderBackground(graphics);
-        int split = (int) (width * .58f);
-        GuiDraw.fill(matrices, 0, 0, split, height, 0xFF151515);
-        GuiDraw.fill(matrices, split, 0, width, height, 0xFF202020);
-        GuiDraw.drawTextWithShadow(matrices, font, "地图添加", 12, 10, managementTab ? 0xFFAAAAAA : 0xFFFFFFFF);
-        GuiDraw.drawTextWithShadow(matrices, font, "地图管理", split / 2, 10, managementTab ? 0xFFFFFFFF : 0xFFAAAAAA);
-        if (managementTab) drawManagement(matrices, split); else drawEditor(matrices, split);
-        if (!notice.isBlank()) GuiDraw.drawTextWithShadow(matrices, font,
-                font.plainSubstrByWidth(notice, Math.max(60, width - split - 16)), split + 8, height - 14, 0xFFFFFF55);
-        super.render(graphics, mouseX, mouseY, delta);
-        if (confirmDelete) drawConfirm(matrices);
-    }
-
-    private void drawEditor(PoseStack matrices, int split) {
-        GuiDraw.drawTextWithShadow(matrices, font, "可导入存档", 10, 38, 0xFFFFFFFF);
-        if (archives.isEmpty()) GuiDraw.drawTextWithShadow(matrices, font, "import 文件夹里没有存档", 10, 58, 0xFFAAAAAA);
-        for (int i = 0; i < archives.size(); i++) {
-            ArchiveEntry entry = archives.get(i);
-            int rowY = 62 + i * 50 - mapListScroll;
-            if (rowY + 50 < 62 || rowY > height) continue;
-            String label = font.plainSubstrByWidth(entry.name() + "  " + entry.displayStatus(), 196);
-            GuiDraw.drawTextWithShadow(matrices, font, label, 8, rowY + 6, 0xFFAAFFAA);
-        }
-        int x = rightPanelX;
-        matrices.pushPose();
-        matrices.translate(0, -rightPanelScrollOffset, 0);
-        enableRightScissor();
-        String[] labels = {
-            "地图ID（字母数字下划线）",
-            "显示名称",
-            "当前选区：" + map.minX + "~" + map.maxX + ", " + map.minZ + "~" + map.maxZ,
-            "物资点（名称 / 坐标 / 字号）",
-            "在副本里手持 loot_tool 左键添加物资点"
+    private boolean showsPage(Page candidate) {
+        return switch(candidate) {
+            case INFO, AREA, MODE, TEAM -> true;
+            case ZONE, LOOT, DROP, POINT -> showsBattleRoyaleSettings();
         };
-        for (int i = 0; i < Math.min(labels.length, labelYs.size()); i++) {
-            GuiDraw.drawTextWithShadow(matrices, font, labels[i], x, labelYs.get(i), i == labels.length - 1 ? 0xFFAAAAAA : 0xFFFFFFFF);
-        }
-        RenderSystem.disableScissor();
-        matrices.popPose();
     }
-
-    private void enableRightScissor() {
-        if (minecraft == null) return;
-        double scale = minecraft.getWindow().getGuiScale();
-        int sx = (int) (rightPanelX * scale);
-        int sy = (int) ((height - rightPanelBottom) * scale);
-        int sw = (int) (rightPanelWidth * scale);
-        int sh = (int) ((rightPanelBottom - rightPanelTop) * scale);
-        RenderSystem.enableScissor(sx, sy, sw, sh);
+    private Map<String,String> values() { return detail==null ? draftText : edits; }
+    private void refresh() { if(minecraft!=null && minecraft.screen==this) init(); }
+    public void setArchives(List<ArchiveEntry> entries) {
+        archives.clear(); if(entries!=null) archives.addAll(entries);
+        if(detail==null || page==Page.AREA) refresh();
     }
-
-    private void drawManagement(PoseStack matrices, int split) {
-        GuiDraw.drawTextWithShadow(matrices, font, "已保存的地图（" + savedMaps.size() + "）", 10, 38, 0xFFFFFFFF);
-        GuiDraw.drawTextWithShadow(matrices, font, detailMode ? "已打开详情：右侧修改后点「保存配置」" : "点击一行查看并配置该地图（不会直接传送）",
-                10, 50, 0xFFAAAAAA);
-        for (int i = 0; i < savedMaps.size(); i++) {
-            GameMap g = savedMaps.get(i); int y = 62 + i * 46 - mapListScroll;
-            if (y < 28 || y > height - 20) continue;
-            boolean selected = detailMode && i == detailIndex;
-            GuiDraw.fill(matrices, 8, y, split - 8, y + 40, selected ? 0xFF3C6E46 : 0xFF303030);
-            GuiDraw.drawTextWithShadow(matrices, font, font.plainSubstrByWidth(
-                    g.displayName == null || g.displayName.isBlank() ? g.mapId : g.displayName, Math.max(80, split - 190)),
-                    14, y + 7, 0xFFFFFFFF);
-            String archiveLabel = archiveNameOf(g);
-            GuiDraw.drawTextWithShadow(matrices, font, font.plainSubstrByWidth("mapId：" + g.mapId
-                    + "  源存档：" + (archiveLabel.isEmpty() ? "未关联" : archiveLabel)
-                    + "  物资点：" + (g.lootPoints == null ? 0 : g.lootPoints.size()) + " 个", Math.max(80, split - 190)),
-                    14, y + 22, 0xFFAAAAAA);
-        }
-        if (detailMode && !detailLabelTexts.isEmpty()) {
-            matrices.pushPose();
-            matrices.translate(0, -rightPanelScrollOffset, 0);
-            enableRightScissor();
-            for (int i = 0; i < detailLabelTexts.size(); i++) {
-                int labelX = i < detailLabelXs.size() ? detailLabelXs.get(i) : rightPanelX;
-                int avail = Math.max(40, rightPanelWidth - (labelX - rightPanelX) - 6);
-                GuiDraw.drawTextWithShadow(matrices, font, font.plainSubstrByWidth(detailLabelTexts.get(i), avail),
-                        labelX, detailLabelYs.get(i), detailLabelColors.get(i));
-            }
-            RenderSystem.disableScissor();
-            matrices.popPose();
-        }
-    }
-
-    private void drawConfirm(PoseStack matrices) {
-        int x = width / 2 - 130, y = height / 2 - 30;
-        GuiDraw.fill(matrices, x, y, x + 260, y + 60, 0xFF111111);
-        GuiDraw.drawTextWithShadow(matrices, font, "确定删除地图 " + deleteMapId + "？", x + 10, y + 10, 0xFFFFFFFF);
-        GuiDraw.drawTextWithShadow(matrices, font, "点击左侧确认，右侧取消", x + 10, y + 28, 0xFFFF5555);
-    }
-
-    @Override
-    public boolean mouseScrolled(double x, double y, double amount) {
-        if (x >= rightPanelX && x < width && y >= rightPanelTop && y <= rightPanelBottom) {
-            rightPanelScrollOffset = Mth.clamp(rightPanelScrollOffset - amount * 20.0, 0.0, rightPanelMaxScroll);
-            for (Map.Entry<AbstractWidget, Integer> entry : originalYMap.entrySet()) entry.getKey().setY((int) Math.round(entry.getValue() - rightPanelScrollOffset));
-            // 滚多少像素 = 控件 Y 坐标就减多少（上面一行），再按新的滚动偏移重新裁剪可见性。
-            applyRightPanelClip();
-            return true;
-        }
-        if (managementTab || (x < width * .58f)) {
-            mapListScroll = Mth.clamp(mapListScroll - (int) (amount * 24), 0, Math.max(0, savedMaps.size() * 46 - height + 80));
-            layout(); return true;
-        }
-        return super.mouseScrolled(x, y, amount);
-    }
-
-    @Override
-    public boolean mouseClicked(double x, double y, int button) {
-        int split = (int) (width * .58f);
-        if (confirmDelete) { if (y > height / 2 && x < width / 2) { MapListSync.requestDelete(deleteMapId); confirmDelete = false; } else if (y > height / 2) confirmDelete = false; return true; }
-        if (y < 28) {
-            if (x < split / 2) {
-                boolean wasDetail = detailMode;
-                managementTab = false;
-                if (wasDetail) {
-                    // 退出详情面板回到「地图添加」：让服务端把编辑副本草稿推回来重新装载。
-                    detailMode = false; detailIndex = -1;
-                    MapEditorSync.requestCurrentState();
+    public void setSavedMaps(List<GameMap> entries) {
+        maps.clear();
+        if(entries!=null) for(var m:entries) if(m!=null) maps.add(m.copy());
+        if(detail!=null) {
+            GameMap incoming=maps.stream().filter(m->Objects.equals(m.mapId,detail.mapId)).findFirst().orElse(null);
+            if(incoming==null) { leave(); return; }
+            if(!dirty) {
+                if(zoneDirty) incoming.zonePhases=detail.zonePhases;
+                detail=incoming.copy();
+            } else {
+                detail.sourceArchivePath=incoming.sourceArchivePath;
+                if(!zoneDirty) {
+                    detail.zonePhases=incoming.copy().zonePhases;
+                    detail.zoneTtkSeconds=incoming.zoneTtkSeconds;
                 }
-                layout();
-            } else if (x < split) { managementTab = true; layout(); }
-            return true;
-        }
-        if (managementTab && button == 0 && x < split - 168) {
-            int relative = (int) (y - 62 + mapListScroll);
-            int i = relative >= 0 ? relative / 46 : -1;
-            if (i >= 0 && i < savedMaps.size()) {
-                int rowTop = 62 + i * 46 - mapListScroll;
-                if (rowTop + 40 >= 62 && rowTop < height) openDetail(i); // 只打开详情面板，不传送
-                return true;
             }
         }
-        return super.mouseClicked(x, y, button);
+        refresh();
+    }
+    public void setMap(GameMap updated) {
+        if(updated==null || detail!=null) return;
+        if(!Objects.equals(draft.mapId,updated.mapId)) draftText.clear();
+        draft=updated.copy(); refresh();
+    }
+    public void setSelection(boolean present,int minX,int minZ,int maxX,int maxZ) {
+        if(detail!=null) return;
+        if(present) {
+            draft.minX=minX; draft.minZ=minZ; draft.maxX=maxX; draft.maxZ=maxZ;
+        }
+        notice=present ? "已填入选区" : "当前没有完整选区";
+        refresh();
+    }
+    private void open(GameMap map) {
+        detail=map.copy(); page=Page.INFO; edits.clear(); offsets.clear();
+        dirty=zoneDirty=picker=false; scroll=0; notice=""; init();
+    }
+    private void leave() {
+        detail=null; edits.clear(); offsets.clear(); dirty=zoneDirty=picker=false;
+        management=true; scroll=0; notice=""; MapEditorSync.requestCurrentState(); init();
+    }
+    private void switchPage(Page next) {
+        offsets.put(page,scroll); page=next; scroll=offsets.getOrDefault(page,0); notice=""; init();
+    }
+    private void tab(boolean manage) {
+        management=manage; listScroll=scroll=0; notice=""; init();
+    }
+    private static String archive(GameMap m) {
+        String s=Objects.toString(m.sourceArchivePath,"").trim().replace('\\','/').replaceAll("/+$","");
+        return s.substring(s.lastIndexOf('/')+1);
+    }
+    private void enterGame(GameMap map) {
+        if(map.mapId==null || !map.mapId.matches("[A-Za-z0-9_-]+")) { notice="地图 ID 不合法"; return; }
+        minecraft.getConnection().sendUnsignedCommand("paimengmods manager game enter "+map.mapId);
+        minecraft.setScreen(null);
+    }
+    private void enterArchive(String name) {
+        if(name.isBlank()) { notice="请先关联存档"; return; }
+        if(detail!=null && name.matches("[A-Za-z0-9_]+")) minecraft.getConnection().sendUnsignedCommand("paimengmods manager enter "+name);
+        else MapEditorSync.enterArchive(name);
+        minecraft.setScreen(null);
+    }
+
+    // 使用游戏自己的字体、控件坐标和焦点系统；不缩放绘制矩阵，不直接操作全局裁剪状态。
+    private class Action extends Button {
+        final int tint;
+        Action(String text,int px,int py,int width,int height,int tint,Runnable action) {
+            super(px,py,width,height,Component.literal(text),b->action.run(),DEFAULT_NARRATION);
+            this.tint=tint;
+            if(font.width(text)>width-8) setTooltip(Tooltip.create(Component.literal(text)));
+        }
+        @Override public void renderWidget(GuiGraphics g,int mx,int my,float delta) {
+            int a=getX(),b=getY(),r=a+getWidth(),d=b+getHeight();
+            boolean hot=active && isHoveredOrFocused();
+            g.fill(a,b,r,d,!active ? 0xff1b2733 : hot ? 0xff36556c : tint==MINT ? 0xff15473f : tint==RED ? 0xff462633 : ROW);
+            if(hot || tint==MINT) g.fill(a,b,a+2,d,hot ? WHITE : MINT);
+            String s=fit(getMessage().getString(),getWidth()-8);
+            g.drawString(font,s,a+(getWidth()-font.width(s))/2,b+(getHeight()-font.lineHeight)/2,active?tint:MUTED,false);
+        }
+    }
+    private Action action(String text,int a,int b,int size,int color,Runnable run) {
+        return addRenderableWidget(new Action(text,a,b,size,20,color,run));
+    }
+    private String fit(String s,int width) {
+        if(font.width(s)<=width) return s;
+        return font.plainSubstrByWidth(s,Math.max(0,width-font.width("…")))+"…";
+    }
+    @Override protected void init() {
+        setFocused(null); clearWidgets(); body.clear(); list.clear(); labels.clear(); bands.clear(); dragging=false;
+        bottom=height-23; left=detail==null ? Mth.clamp(width/3,106,240) : Mth.clamp(width/5,88,158);
+        x=left+13; w=width-x-16; y=TOP+7;
+        if(deleting!=null) {
+            action("确认删除",width/2-104,height/2+5,100,RED,()->{
+                MapListSync.requestDelete(deleting); deleting=null; notice="已提交删除请求"; init();
+            });
+            action("取消",width/2+4,height/2+5,100,WHITE,()->{deleting=null; init();});
+            return;
+        }
+        if(detail==null) {
+            action("地图添加",7,8,68,management?WHITE:MINT,()->tab(false));
+            action("地图管理",79,8,68,management?MINT:WHITE,()->tab(true));
+            buildList();
+            if(!management) {
+                action("保存地图",width-134,8,72,MINT,this::save);
+                action("取消",width-57,8,50,WHITE,()->minecraft.setScreen(null));
+                basic(); area();
+                if(showsPage(Page.POINT)) points();
+            }
+        } else {
+            if(!showsPage(page)) {
+                offsets.put(page,scroll);
+                page=Page.MODE;
+                scroll=0;
+            }
+            action("返回列表",7,8,left-12,WHITE,this::leave);
+            boolean zone=page==Page.ZONE;
+            action(zone?"保存毒圈":"保存配置",width-87,8,79,MINT,zone?this::saveZones:this::save);
+            var visiblePages=Arrays.stream(Page.values()).filter(this::showsPage).toList();
+            int step=Math.min(30,(bottom-TOP)/visiblePages.size());
+            for(int i=0;i<visiblePages.size();i++) {
+                Page p=visiblePages.get(i);
+                addRenderableWidget(new Action(p.title,7,TOP+i*step,left-12,step-2,p==page?MINT:WHITE,()->switchPage(p)));
+            }
+            switch(page) {
+                case INFO -> basic();
+                case AREA -> area();
+                case TEAM -> teams();
+                case ZONE -> zones();
+                case LOOT, DROP -> pools(page==Page.DROP);
+                case MODE -> modes();
+                case POINT -> points();
+            }
+        }
+        maxScroll=Math.max(0,y+5-bottom); position();
+        if(!requested) {
+            requested=true; MapEditorSync.requestArchives(); MapListSync.requestList(); MapEditorSync.requestCurrentState();
+        }
+    }
+    private void buildList() {
+        listEnd=management?width-10:left-4; listStep=management?46:59;
+        int n=management?maps.size():archives.size();
+        maxList=Math.max(0,n*listStep-(bottom-TOP));
+        for(int i=0;i<n;i++) {
+            int b=TOP+i*listStep;
+            if(management) {
+                GameMap m=maps.get(i);
+                String title=m.displayName==null || m.displayName.isBlank()?m.mapId:m.displayName;
+                list.add(new Placed(action(title,9,b+2,listEnd-151,WHITE,()->open(m)),b+2));
+                list.add(new Placed(action("进入游戏维度",listEnd-137,b+2,86,MINT,()->enterGame(m)),b+2));
+                list.add(new Placed(action("删除",listEnd-46,b+2,44,RED,()->{deleting=m.mapId; init();}),b+2));
+            } else {
+                var a=archives.get(i);
+                list.add(new Placed(action("进入副本",10,b+30,listEnd-17,WHITE,()->enterArchive(a.name())),b+30));
+            }
+        }
+    }
+    private void position() {
+        scroll=Mth.clamp(scroll,0,maxScroll); listScroll=Mth.clamp(listScroll,0,maxList);
+        clip(body,scroll); clip(list,listScroll);
+    }
+    private void clip(List<Placed> items,int offset) {
+        for(var item:items) {
+            var widget=item.widget(); int b=item.y()-offset; widget.setY(b);
+            widget.visible=b>=TOP && b+widget.getHeight()<=bottom;
+            if(!widget.visible && getFocused()==widget) setFocused(null);
+        }
+    }
+    private void heading(String s) {
+        bands.add(new int[]{y,y+20});
+        labels.add(new Label(x+7,y+5,w-12,MINT,()->s)); y+=27;
+    }
+    private void line(String s) { live(()->s,MUTED); }
+    private void live(Supplier<String> text,int color) {
+        labels.add(new Label(x,y,w,color,text)); y+=Math.max(16,font.lineHeight+5);
+    }
+    private void row(String a,Runnable first,String b,Runnable second) {
+        int half=(w-6)/2;
+        body.add(new Placed(action(a,x,y,half,WHITE,first),y));
+        body.add(new Placed(action(b,x+half+6,y,w-half-6,b.equals("删除")?RED:WHITE,second),y)); y+=27;
+    }
+    private Action full(String title,Runnable run) {
+        Action a=action(title,x,y,w,WHITE,run); body.add(new Placed(a,y)); y+=26; return a;
+    }
+    private static String text(Object v) {
+        if(v instanceof Double d && d==Math.rint(d)) return Long.toString(d.longValue());
+        return Objects.toString(v,"");
+    }
+    private String value(String key,Object original) { return values().getOrDefault(key,text(original)); }
+    private int integer(String key,int original,int min,int max) {
+        long n=original;
+        try { n=Long.parseLong(value(key,original)); } catch(NumberFormatException ignored) {}
+        return (int)Math.max(min,Math.min(max,n));
+    }
+    private double decimal(String key,double original,double min,double max) {
+        double n=original;
+        try { n=Double.parseDouble(value(key,original)); } catch(NumberFormatException ignored) {}
+        return Mth.clamp(Double.isFinite(n)?n:min,min,max);
+    }
+    private EditBox field(String key,String title,Object original,int limit) {
+        boolean number=original instanceof Number;
+        int size=number?Math.min(92,Math.max(56,w/4)):w;
+        boolean inline=number && font.width(title)+size+10<=w;
+        labels.add(new Label(x,y+(inline?5:0),inline?w-size-6:w,WHITE,()->title));
+        if(!inline) y+=Math.max(14,font.lineHeight+4);
+        EditBox f=new EditBox(font,x+w-size,y,size,20,Component.literal(title));
+        f.setMaxLength(limit);
+        f.setValue(value(key,original));
+        f.moveCursorToEnd(); f.setHighlightPos(f.getValue().length());
+        if(number) f.setFilter(s->original instanceof Double ? s.matches("[0-9]*\\.?[0-9]*") : s.matches("[0-9]*"));
+        f.setTextColor(WHITE);
+        f.setResponder(s->{
+            notice="";
+            values().put(key,s);
+            if(detail!=null) { if(key.startsWith("zone:")) zoneDirty=true; else dirty=true; }
+        });
+        body.add(new Placed(addRenderableWidget(f),y)); y+=29; return f;
+    }
+    private void num(String key,String title,Number n) { field(key,title,n,n instanceof Double?24:10); }
+    private void basic() {
+        GameMap m=current(); heading(detail==null?"新建地图  /  编辑副本":"地图标识");
+        field("id",detail==null?"地图 ID · 字母数字下划线":"地图 ID · 只读",m.mapId,64).setEditable(detail==null);
+        field("name","显示名称",m.displayName,128);
+        if(detail==null || !showsBattleRoyaleSettings()) return;
+        heading("航线与轰炸区");
+        num("speed","飞行速度  0.5~20 格/刻",m.flightSpeed);
+        live(()->"每秒飞行 "+text(decimal("speed",m.flightSpeed,.5,20)*20)+" 格",MUTED);
+        num("red","轰炸半径  20~150 格",m.redZoneRadius);
+        num("interval","轰炸间隔  30~600 秒",m.redZoneIntervalSeconds);
+        live(()->"每 "+integer("interval",m.redZoneIntervalSeconds,30,600)+" 秒一次 · 半径 "+integer("red",m.redZoneRadius,20,150)+" 格",GOLD);
+    }
+    private void area() {
+        GameMap m=current(); heading("选区范围");
+        line("X    "+m.minX+"  ~  "+m.maxX); line("Z    "+m.minZ+"  ~  "+m.maxZ);
+        if(detail==null) {
+            row("使用当前选区",MapEditorSync::requestSelection,"清空选区",()->{
+                MapEditorSync.clearSelection(); m.minX=m.minZ=m.maxX=m.maxZ=0; notice="已清空选区"; init();
+            }); return;
+        }
+        heading("源存档"); String source=archive(m);
+        live(()->source.isEmpty()?"未关联 · 请先选择存档":source,source.isEmpty()?GOLD:MINT);
+        if(!source.isEmpty()) line(m.sourceArchivePath);
+        full(picker?"收起存档列表":source.isEmpty()?"关联存档":"更换关联存档",()->{
+            picker=!picker; if(picker) MapEditorSync.requestArchives(); init();
+        });
+        if(picker) {
+            line("点击存档立即保存关联");
+            row("刷新存档",MapEditorSync::requestArchives,"收起",()->{picker=false;init();});
+            if(archives.isEmpty()) line("import 目录中暂无存档");
+            for(var a:archives) full(a.name(),()->{
+                MapEditorSync.linkArchive(m.mapId,a.name()); picker=false; notice="已提交关联："+a.name(); init();
+            });
+        }
+        full("进入编辑副本去圈选",()->enterArchive(source)).active=!source.isEmpty();
+        full(showsBattleRoyaleSettings()?"进入游戏维度配物资":"进入游戏维度",()->enterGame(m));
+    }
+    private int teamCount() { return integer("teams",detail.maxTeams,2,25); }
+    private int teamSize() { return integer("size",detail.maxTeamSize,1,4); }
+    private int capacity() { return teamCount()*teamSize(); }
+    private int tdmSize() { return integer("tdmSize", detail.getTdmTeamSize(), 1, GameMap.MAX_TDM_TEAM_SIZE); }
+    private void teams() {
+        boolean tdm = BattleModeRegistry.TDM.equals(detail.effectiveModeId());
+        boolean assault = BattleModeRegistry.ASSAULT.equals(detail.effectiveModeId());
+        heading("队伍与开局");
+        if (tdm) live(()->"红队最多 "+tdmSize()+" 人 · 蓝队最多 "+tdmSize()+" 人",MINT);
+        else if (showsBattleRoyaleSettings()) live(()->teamCount()+" 队 × "+teamSize()+" 人 = "+capacity()+" 人",MINT);
+        num("rooms","最大并发房间数  1~8",detail.maxRooms);
+        live(()->"同一张地图可同时进行的独立对局数量",MINT);
+        live(()->"当前运行中房间："+detail.runningRooms+" / "+integer("rooms",detail.maxRooms,1,8),GOLD);
+        if (assault) {
+            num("tdmSize", "攻守双方每队最多  1~" + GameMap.MAX_TDM_TEAM_SIZE, detail.getTdmTeamSize());
+            num("tdmRequired", "自动开局所需真人数", detail.tdmRequiredPlayers);
+            num("tdmBots", "攻防人机填充数", detail.getAssaultBotFill());
+            line("普通攻防：红蓝共用额度；纯 NPC 攻方：此额度只补蓝方。");
+            num("warm", "准备倒计时  10~1800 秒", detail.warmupSeconds);
+            return;
+        }
+        if (tdm) {
+            num("tdmSize", "红队／蓝队每队最多  1~" + GameMap.MAX_TDM_TEAM_SIZE, detail.getTdmTeamSize());
+            num("tdmBots", "人机填充总数", detail.getTdmBotFill());
+            live(() -> "最多填充 " + (2 * tdmSize() - 1) + " 名，不超过任一阵营人数上限", GOLD);
+            num("tdmRequired", "自动开局所需真人数", detail.tdmRequiredPlayers);
+            num("warm", "准备倒计时  10~1800 秒", detail.warmupSeconds);
+            return;
+        }
+        if (!showsBattleRoyaleSettings()) {
+            line("外部玩法的声明参数在「玩法选择」页查看");
+            return;
+        }
+        num("teams","最大队伍数  2~25",detail.maxTeams);
+        num("size","每队人数  1~4",detail.maxTeamSize);
+        num("required","开局人数  1~总人数",detail.requiredPlayersToStart);
+        num("warm","热身时间  10~1800 秒",detail.warmupSeconds);
+        live(()->"满 "+integer("required",detail.requiredPlayersToStart,1,capacity())+" 人开始热身 · "+integer("warm",detail.warmupSeconds,10,1800)+" 秒",GOLD);
+        heading("人机补充");
+        num("bots","填补上限  0~100",detail.maxBotFill);
+        num("wave","基础间隔  10~600 秒",detail.botWaveIntervalSeconds);
+        live(()->{int n=integer("wave",detail.botWaveIntervalSeconds,10,600); return "实际间隔  "+n+"~"+text(n*1.5)+" 秒";},MINT);
+        line("常规 1~2 名，另尝试骚扰 1 名"); line("骚扰距离 15~50 格 · 共用名额");
+    }
+    private void modes() {
+        String selected = detail.effectiveModeId();
+        var options = modes.isEmpty() ? List.of(
+                new MapEditorSync.ModeOption(BattleModeRegistry.CLASSIC, "经典模式", true),
+                new MapEditorSync.ModeOption(BattleModeRegistry.FROZEN, "极寒模式", true),
+                new MapEditorSync.ModeOption(BattleModeRegistry.TDM, "团队竞技", true),
+                new MapEditorSync.ModeOption(BattleModeRegistry.ASSAULT, "攻防模式", true)) : modes;
+        heading("玩法选择 · 单选");
+        if (options.stream().noneMatch(mode -> mode.id().equals(selected))) {
+            line("当前玩法未注册：" + selected);
+        }
+        // 内置选项放在前面，参数紧跟其后；外部选项多时仍可滚动选择。
+        for (var mode : options.subList(0, Math.min(4, options.size()))) modeButton(mode, selected);
+        switch (selected) {
+            case BattleModeRegistry.CLASSIC -> { }
+            case BattleModeRegistry.FROZEN -> {
+                heading("极寒参数");
+                num("storms","暴风雪次数  1~10",detail.blizzardCount);
+                num("duration","暴风雪时长  30~600 秒",detail.blizzardDurationSeconds);
+                num("clear","晴天时长  30~600 秒",detail.clearWeatherDurationSeconds);
+            }
+            case BattleModeRegistry.TDM -> {
+                heading("团队竞技参数");
+                num("tdmKills", "目标团队击杀数  1~" + GameMap.MAX_TDM_KILL_TARGET, detail.tdmKillTarget);
+                num("tdmRespawn", "复活延迟秒数  1~" + GameMap.MAX_TDM_RESPAWN_DELAY, detail.tdmRespawnDelay);
+                field("tdmPool", "武器自选终端池 · 可粘贴长文本", detail.tdmTerminalPool, GameMap.MAX_TDM_POOL_LENGTH);
+                line("|| 分组，|and| 绑定；末尾空格加数量");
+                line("支持普通物资池的 NBT 写法；留空使用默认池");
+                heading("红蓝出生点");
+                line("进入游戏维度，用红方或蓝方出生点工具右键标记");
+                line("已保存：红队 " + detail.syncedRedSpawns + " 个，蓝队 " + detail.syncedBlueSpawns + " 个");
+                line("未标记的阵营将使用地图安全出生区");
+                heading("商店点位");
+                line("已保存：" + detail.syncedShops + " 个");
+                line("在编辑副本用商店工具右键标记，左键或潜行右键删除");
+                line("保存地图后，新建团队竞技房间时自动生成终端");
+            }
+            case BattleModeRegistry.ASSAULT -> {
+                heading("攻防规则 · 红方进攻／蓝方防守");
+                full("进攻方纯 NPC 模式：" + (detail.assaultAttackersNpcOnly ? "开启" : "关闭"), () -> {
+                    detail.assaultAttackersNpcOnly = !detail.assaultAttackersNpcOnly;
+                    dirty = true;
+                    init();
+                });
+                line("开启后，真人全部守蓝方，红方由人机补满。");
+                boolean respawn = Boolean.parseBoolean(value("defenderRespawn", Boolean.toString(detail.defenderRespawn)));
+                full("守方自动复活：" + (respawn ? "开启" : "关闭"), () -> {
+                    detail.defenderRespawn = !respawn;
+                    dirty = true;
+                    init();
+                });
+                num("assaultDelay", "守方复活延迟（秒）", detail.assaultRespawnDelay);
+                field("attackLoadout", "攻方固定配装 · 可粘贴长文本", detail.assaultAttackerLoadout, GameMap.MAX_ASSAULT_LOADOUT);
+                field("defendLoadout", "守方固定配装 · 可粘贴长文本", detail.assaultDefenderLoadout, GameMap.MAX_ASSAULT_LOADOUT);
+                line("|| 分组，|and| 绑定；所有组都发放，支持数量和 NBT。");
+                line("留空、写法无效或超过背包容量时使用基础装备。");
+                line("已保存出生点：红方 " + detail.syncedRedSpawns + " 个，蓝方 " + detail.syncedBlueSpawns + " 个");
+                if (detail.assaultObjective == null) line("未设置据点 · 开局前请先圈选。");
+                else {
+                    var a = detail.assaultObjective;
+                    line("据点角 A：" + a.minX() + ", " + a.minY() + ", " + a.minZ());
+                    line("据点角 B：" + a.maxX() + ", " + a.maxY() + ", " + a.maxZ());
+                }
+                line("在编辑副本持据点工具右键两个角，潜行右键清除，之后保存地图。");
+            }
+            default -> modepackParameters(selected);
+        }
+        if (options.size() > 4) {
+            heading("外部玩法");
+            for (var mode : options.subList(4, options.size())) modeButton(mode, selected);
+        }
+    }
+
+    private void modepackParameters(String selected) {
+        var mode = modes.stream().filter(option -> option.id().equals(selected)).findFirst().orElse(null);
+        if (mode == null || mode.parameters().isEmpty()) {
+            line("当前玩法没有可显示的参数声明");
+            return;
+        }
+        heading("模式包参数 · 服务端默认值");
+        mode.parameters().forEach(this::line);
+        line("允许覆盖的参数可在地图 JSON 中设置");
+    }
+
+    private void modeButton(MapEditorSync.ModeOption mode, String selected) {
+        boolean checked = mode.id().equals(selected);
+        String title = (checked ? "● " : "○ ") + mode.name() + (mode.playable() ? "" : " · 暂不可开局");
+        body.add(new Placed(action(title, x, y, w, checked ? MINT : WHITE, () -> {
+            if (checked) return;
+            detail.modeId = mode.id();
+            // 只切换显示依据；旧字段与输入草稿继续交给原有保存逻辑。
+            dirty = true;
+            scroll = 0;
+            init();
+        }), y));
+        y += 26;
+    }
+    private void pools(boolean drop) {
+        String key=drop?"drop":"pool", original=drop?detail.airdropLootPool:detail.lootPool;
+        heading(drop?"空投物资池":"普通物资池");
+        EditBox box=field(key,"物品列表 · 可粘贴长文本",original,POOL_LIMIT);
+        box.setHint(Component.literal("minecraft:apple 2"));
+        live(()->box.getValue().getBytes(java.nio.charset.StandardCharsets.UTF_8).length+" / "+POOL_LIMIT+" 字节",MINT);
+        line("|| 分组，|and| 绑定同刷"); line("末尾空格加数量，例如："); line("minecraft:apple 2 || minecraft:bread");
+        if(drop) {
+            num("drops","空投上限  0~20",detail.maxAirdrops);
+            String stages=detail.airdropStages==null || detail.airdropStages.isEmpty()?"2,4":String.join(",",detail.airdropStages.stream().map(String::valueOf).toList());
+            field("stages","触发阶段  1~"+ZonePhaseConfig.MAX_PHASES+" · 例 2,4",stages,128);
+        } else num("boxes","物资箱上限  1~10000",detail.maxLootBoxes);
+    }
+    private double radius() { return Math.min(Math.abs(detail.maxX-detail.minX),Math.abs(detail.maxZ-detail.minZ))/2.0; }
+    private void zones() {
+        if(detail.zonePhases==null) detail.zonePhases=new ArrayList<>();
+        heading("圈外淘汰 · 单独保存");
+        num("zone:global","全局淘汰  1~3600 秒",detail.zoneTtkSeconds);
+        line("阶段淘汰填 0 跟随全局"); line("清空阶段并保存可恢复默认");
+        for(int i=0;i<detail.zonePhases.size();i++) {
+            final int index=i; var p=detail.zonePhases.get(i); String k="zone:"+i+":";
+            heading("阶段 "+(i+1));
+            num(k+"wait","等待  30~900 秒",p.waitTime); num(k+"shrink","缩圈  30~900 秒",p.shrinkTime);
+            num(k+"radius","半径  0~"+text(radius())+" 格",p.radius); num(k+"ttk","淘汰  0~3600 秒",p.zoneTtkSeconds);
+            full("删除阶段 "+(i+1),()->{readZones(); detail.zonePhases.remove(index); zoneDirty=true; init();});
+        }
+        full("添加阶段  "+detail.zonePhases.size()+" / "+ZonePhaseConfig.MAX_PHASES,()->{
+            readZones(); int n=detail.zonePhases.size(); if(n>=ZonePhaseConfig.MAX_PHASES) return;
+            double r=n==0?radius():detail.zonePhases.get(n-1).radius;
+            detail.zonePhases.add(new ZonePhaseConfig(ZonePhaseConfig.MAX_SECONDS,60,r*.6,com.paimeng.battleroyale.zone.ZoneStages.defaultTtkAt(n)));
+            zoneDirty=true; scroll=Math.max(0,y-32-TOP); init();
+        }).active=detail.zonePhases.size()<ZonePhaseConfig.MAX_PHASES;
+        row("保存毒圈",this::saveZones,"收起",()->switchPage(Page.INFO));
+    }
+    private void readZones() {
+        for(int i=0;i<detail.zonePhases.size();i++) {
+            var p=detail.zonePhases.get(i); String k="zone:"+i+":";
+            p.waitTime=integer(k+"wait",p.waitTime,30,900); p.shrinkTime=integer(k+"shrink",p.shrinkTime,30,900);
+            p.radius=decimal(k+"radius",p.radius,0,radius()); p.zoneTtkSeconds=decimal(k+"ttk",p.zoneTtkSeconds,0,3600);
+            p.clampIntoRange(radius());
+        }
+        edits.keySet().removeIf(k->k.startsWith("zone:") && !k.equals("zone:global"));
+    }
+    private void saveZones() {
+        readZones(); detail.zoneTtkSeconds=decimal("zone:global",detail.zoneTtkSeconds,1,3600);
+        edits.remove("zone:global"); zoneDirty=false;
+        MapEditorSync.saveZonePhases(detail.mapId,detail.zonePhases,detail.zoneTtkSeconds);
+        notice="已发送毒圈配置 · "+detail.zonePhases.size()+" 阶段"; init();
+    }
+    private static String pointKey(LootPoint p) { return "point:"+p.x()+":"+p.y()+":"+p.z()+":"; }
+    private void points() {
+        GameMap m=current();
+        if(detail!=null) {
+            heading("手动物资点"); line("进入游戏维度放置或调整"); full("进入游戏维度配物资",()->enterGame(m));
+        }
+        if(m.lootPoints==null) m.lootPoints=new ArrayList<>();
+        heading("地标物资点  /  "+m.lootPoints.size());
+        if(detail==null) line("副本中用 loot_tool 左键添加");
+        for(int i=0;i<m.lootPoints.size();i++) {
+            final int index=i; LootPoint p=m.lootPoints.get(i); String k=pointKey(p);
+            line("#"+(i+1)+"   "+text(p.x())+", "+p.y()+", "+text(p.z()));
+            field(k+"name","地标名称",p.name(),128); num(k+"font","字号  6~32",p.fontSize());
+            row("更新",()->{
+                applyPoint(index); if(detail==null) MapEditorSync.renameLoot(index,p.name(),p.fontSize());
+                notice=detail==null?"已发送物资点更新":"已更新，记得保存配置"; init();
+            },"删除",()->{
+                values().keySet().removeIf(s->s.startsWith(k));
+                if(detail==null) MapEditorSync.deleteLoot(index);
+                else { m.lootPoints.remove(index); dirty=true; notice="已删除，记得保存配置"; init(); }
+            });
+        }
+    }
+    private void applyPoint(int i) {
+        LootPoint p=current().lootPoints.get(i); String k=pointKey(p);
+        String name=value(k+"name",p.name()).trim(); int size=integer(k+"font",p.fontSize(),6,32);
+        if(detail==null) {
+            p.setName(name); p.setFontSize(size);
+        } else {
+            // GameMap.copy 只复制列表，不能修改原列表中共享的地标。
+            detail.lootPoints.set(i,new LootPoint(p.x(),p.y(),p.z(),name.isEmpty()?p.name():name,size));
+            dirty=true;
+        }
+        values().remove(k+"name"); values().remove(k+"font");
+    }
+    private void save() {
+        GameMap m=current(); String id=value("id",m.mapId).trim();
+        if(!id.matches("[A-Za-z0-9_]+")) { notice="地图 ID 只能用字母数字下划线"; return; }
+        if(detail==null) {
+            if(!id.equals(draft.mapId) && maps.stream().anyMatch(g->id.equals(g.mapId))) { notice="地图 ID 已存在，请换一个"; return; }
+            if(m.minX==0 && m.maxX==0 && m.minZ==0 && m.maxZ==0) { notice="请先使用当前选区"; return; }
+            m.mapId=id; m.displayName=value("name",m.displayName).trim(); m.normalizeFlightSpeed(); m.normalizeMatchLimits();
+            MapEditorSync.sendSave(m,false); draftText.clear(); tab(true); notice="已发送地图保存请求"; return;
+        }
+        if(!id.equals(detail.mapId)) { notice="不能修改已有地图 ID"; return; }
+        if(value("pool",m.lootPool).trim().getBytes(java.nio.charset.StandardCharsets.UTF_8).length>POOL_LIMIT
+                || value("drop",m.airdropLootPool).trim().getBytes(java.nio.charset.StandardCharsets.UTF_8).length>POOL_LIMIT) {
+            notice="物资池超过 16384 字节，请缩短后保存"; return;
+        }
+        String tdmPool = value("tdmPool",m.tdmTerminalPool).trim();
+        if (tdmPool.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > GameMap.MAX_TDM_POOL_LENGTH) {
+            notice="武器自选池超过 4096 字节，请缩短后保存"; return;
+        }
+        m.displayName=value("name",m.displayName).trim(); m.flightSpeed=decimal("speed",m.flightSpeed,.5,20);
+        m.maxRooms=integer("rooms",m.maxRooms,1,8);
+        m.maxTeams=teamCount(); m.maxTeamSize=teamSize(); m.requiredPlayersToStart=integer("required",m.requiredPlayersToStart,1,capacity());
+        m.warmupSeconds=integer("warm",m.warmupSeconds,10,1800); m.maxBotFill=integer("bots",m.maxBotFill,0,100);
+        m.botWaveIntervalSeconds=integer("wave",m.botWaveIntervalSeconds,10,600);
+        m.redZoneRadius=integer("red",m.redZoneRadius,20,150); m.redZoneIntervalSeconds=integer("interval",m.redZoneIntervalSeconds,30,600);
+        m.blizzardCount=integer("storms",m.blizzardCount,1,10); m.blizzardDurationSeconds=integer("duration",m.blizzardDurationSeconds,30,600);
+        m.clearWeatherDurationSeconds=integer("clear",m.clearWeatherDurationSeconds,30,600);
+        m.tdmTeamSize = tdmSize();
+        m.tdmBotFill = integer("tdmBots", m.tdmBotFill, 0, 2 * m.tdmTeamSize - 1);
+        m.tdmRequiredPlayers = integer("tdmRequired", m.tdmRequiredPlayers, 1, 2 * m.tdmTeamSize);
+        m.tdmKillTarget=integer("tdmKills",m.tdmKillTarget,1,GameMap.MAX_TDM_KILL_TARGET);
+        m.tdmRespawnDelay=integer("tdmRespawn",m.tdmRespawnDelay,1,GameMap.MAX_TDM_RESPAWN_DELAY);
+        m.tdmTerminalPool=tdmPool;
+        String attack = value("attackLoadout", m.assaultAttackerLoadout).trim();
+        String defend = value("defendLoadout", m.assaultDefenderLoadout).trim();
+        if (attack.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > GameMap.MAX_ASSAULT_LOADOUT
+                || defend.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > GameMap.MAX_ASSAULT_LOADOUT) {
+            notice="攻守配装每栏最多 " + GameMap.MAX_ASSAULT_LOADOUT + " 字节";
+            return;
+        }
+        m.assaultAttackerLoadout=attack;
+        m.assaultDefenderLoadout=defend;
+        m.assaultRespawnDelay=integer("assaultDelay",m.assaultRespawnDelay,1,GameMap.MAX_TDM_RESPAWN_DELAY);
+        m.copyMode(m);
+        m.normalizeMatchLimits();
+        m.lootPool=value("pool",m.lootPool).trim(); m.airdropLootPool=value("drop",m.airdropLootPool).trim();
+        m.maxLootBoxes=integer("boxes",m.maxLootBoxes,1,10000); m.maxAirdrops=integer("drops",m.maxAirdrops,0,20);
+        Set<Integer> stages=new TreeSet<>();
+        for(String token:value("stages","").split("[,，;；/\\s]+")) try {
+            int n=Integer.parseInt(token); if(n>=1 && n<=ZonePhaseConfig.MAX_PHASES) stages.add(n);
+        } catch(NumberFormatException ignored) {}
+        if(!stages.isEmpty()) m.airdropStages=new ArrayList<>(stages);
+        m.normalizeLootConfiguration();
+        if(m.lootPoints!=null) for(int i=0;i<m.lootPoints.size();i++) applyPoint(i);
+        MapEditorSync.sendSave(m,true); dirty=false; edits.keySet().removeIf(k->!k.startsWith("zone:"));
+        notice=zoneDirty?"配置已发送 · 毒圈还需单独保存":"已发送地图配置"; init();
+    }
+
+    private static void guard(EditBox f) {
+        int n=f.getValue().length();
+        if(f.getCursorPosition()>=0 && f.getCursorPosition()<=n) {
+            try { f.getHighlighted(); return; } catch(IndexOutOfBoundsException ignored) {}
+        }
+        f.setCursorPosition(n); f.setHighlightPos(n);
+    }
+    private void drawList(GuiGraphics g,int mx,int my) {
+        int size=management?maps.size():archives.size();
+        g.enableScissor(4,TOP,listEnd,bottom);
+        try {
+            if(size==0) g.drawString(font,management?"暂无地图 · 在地图添加页新建":"暂无可导入存档",10,TOP+8,MUTED,false);
+            for(int i=0;i<size;i++) {
+                int b=TOP+i*listStep-listScroll; if(b+listStep<TOP || b>=bottom) continue;
+                g.fill(7,b,listEnd,b+listStep-4,mx>=7 && mx<listEnd && my>=b && my<b+listStep-4?0xff23394c:PANEL);
+                if(management) {
+                    GameMap m=maps.get(i); String a=archive(m);
+                    String s="ID  "+m.mapId+"   /   "+(a.isBlank()?"未关联":a)+"   /   地标 "+(m.lootPoints==null?0:m.lootPoints.size());
+                    g.drawString(font,fit(s,listEnd-20),12,b+27,MUTED,false);
+                } else {
+                    var a=archives.get(i);
+                    g.drawString(font,fit(a.name(),listEnd-14),10,b+3,WHITE,false);
+                    g.drawString(font,fit(a.displayStatus(),listEnd-14),10,b+16,MUTED,false);
+                }
+            }
+        } finally { g.disableScissor(); }
+        bar(g,listEnd+1,listScroll,maxList);
+    }
+    private int thumb(int max) { int track=bottom-TOP; return Math.max(12,track*track/(track+max)); }
+    private void bar(GuiGraphics g,int a,int offset,int max) {
+        if(max<=0) return;
+        int h=thumb(max), b=TOP+(int)((bottom-TOP-h)*(double)offset/max);
+        g.fill(a,TOP,a+3,bottom,ROW); g.fill(a,b,a+3,b+h,MINT);
+    }
+    @Override public void render(GuiGraphics g,int mx,int my,float delta) {
+        renderBackground(g); g.fill(0,0,width,height,0xe408111c);
+        if(deleting!=null) {
+            g.fill(width/2-114,height/2-35,width/2+114,height/2+35,PANEL);
+            g.drawCenteredString(font,fit("确认删除地图 "+deleting+"？",215),width/2,height/2-20,RED);
+            super.render(g,mx,my,delta); return;
+        }
+        g.fill(0,0,width,34,PANEL); g.fill(0,33,width,34,ROW);
+        if(detail==null) drawList(g,mx,my);
+        else {
+            g.fill(4,TOP,left,bottom,PANEL);
+            g.drawString(font,fit(page.title+"  /  "+detail.mapId,width-x-94),x,14,WHITE,false);
+        }
+        if(detail!=null || !management) {
+            g.fill(x-7,TOP,width-5,bottom,PANEL);
+            g.enableScissor(x-6,TOP,width-10,bottom);
+            try {
+                for(int[] band:bands) g.fill(x,band[0]-scroll,x+w,band[1]-scroll,ROW);
+                for(Label label:labels) {
+                    int b=label.y()-scroll; if(b<TOP || b+font.lineHeight>bottom) continue;
+                    String s=label.text().get();
+                    g.drawString(font,fit(s,label.width()),label.x(),b,label.color(),false);
+                    if(mx>=label.x() && mx<label.x()+label.width() && my>=b && my<b+font.lineHeight && font.width(s)>label.width())
+                        setTooltipForNextRenderPass(Component.literal(s));
+                }
+            } finally { g.disableScissor(); }
+            bar(g,width-10,scroll,maxScroll);
+        }
+        for(var p:body) if(p.widget() instanceof EditBox f && f.visible) {
+            guard(f);
+            if(f.isFocused()) g.fill(f.getX(),f.getY()+20,f.getX()+f.getWidth(),f.getY()+21,MINT);
+        }
+        String status=detail==null?(management?"点击地图名称编辑 · 进入按钮才会传送":"选择存档进入副本，圈选后保存"):
+                (dirty?"配置未保存  ":"")+(zoneDirty?"毒圈未保存":"");
+        if(status.isBlank()) status=showsPage(Page.ZONE)?"滚轮浏览 · 毒圈单独保存":"滚轮浏览";
+        String msg=notice.isBlank()?status:notice;
+        g.drawString(font,fit(msg,width-20),10,height-16,notice.isBlank() && !dirty && !zoneDirty?MUTED:GOLD,false);
+        super.render(g,mx,my,delta);
+    }
+    @Override public boolean mouseScrolled(double mx,double my,double amount) {
+        if(deleting!=null) return true;
+        if(detail==null && (management || mx<left)) listScroll-=(int)Math.round(amount*25);
+        else scroll-=(int)Math.round(amount*24);
+        position(); return true;
+    }
+    private void dragTo(double my) {
+        int h=thumb(maxScroll); scroll=(int)Math.round((my-TOP-h*.5)*maxScroll/Math.max(1,bottom-TOP-h)); position();
+    }
+    @Override public boolean mouseClicked(double mx,double my,int button) {
+        if(deleting==null && button==0 && my>=TOP && my<bottom) {
+            if(maxScroll>0 && mx>=width-14) { dragging=true; dragTo(my); return true; }
+            if(detail==null && management && mx>=7 && mx<listEnd-141) {
+                int local=(int)my-TOP+listScroll,index=local/listStep;
+                if(index<maps.size() && local%listStep<listStep-4) { open(maps.get(index)); return true; }
+            }
+        }
+        boolean handled=super.mouseClicked(mx,my,button);
+        // 按钮回调可能已经重建页面，不能让已移除的按钮继续接收键盘事件。
+        if(getFocused()!=null && !children().contains(getFocused())) setFocused(null);
+        return handled;
+    }
+    @Override public boolean mouseDragged(double mx,double my,int button,double dx,double dy) {
+        if(dragging) { dragTo(my); return true; }
+        return super.mouseDragged(mx,my,button,dx,dy);
+    }
+    @Override public boolean mouseReleased(double mx,double my,int button) {
+        dragging=false; return super.mouseReleased(mx,my,button);
+    }
+    @Override public boolean keyPressed(int key,int scan,int mods) {
+        if(key==256 && deleting!=null) { deleting=null; init(); return true; }
+        return super.keyPressed(key,scan,mods);
     }
 }

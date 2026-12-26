@@ -91,9 +91,19 @@ public final class RegionHealthProbe implements AutoCloseable {
         }
         ByteBuffer head = ByteBuffer.allocate(5);
         try {
-            long read = channel.read(head, start);
-            if (read < 5) {
-                return "读不到完整区块头（只有 " + Math.max(read, 0) + " 字节）";
+            // FileChannel.read 允许“部分读”（返回少于请求的字节数）而不出错，
+            // 必须循环读满 5 字节；只读一次会把偶发短读的好区块误判成损坏并跳过——
+            // 这正是实机“偶发掉区块”的一个随机来源。
+            int got = 0;
+            while (head.hasRemaining()) {
+                int read = channel.read(head, start + got);
+                if (read <= 0) {
+                    break;
+                }
+                got += read;
+            }
+            if (head.hasRemaining()) {
+                return "读不到完整区块头（只有 " + got + " 字节）";
             }
         } catch (IOException e) {
             return "读取区块头失败：" + e;

@@ -102,7 +102,7 @@ public final class TeamManager {
      * @return null = 允许执行；非 null = 直接把这个失败 Result 回给玩家
      */
     private static Result lobbyManagementGate() {
-        return GameManager.INSTANCE.getPhase() == GamePhase.WAITING
+        return GameManager.current().getPhase() == GamePhase.WAITING
                 ? null
                 : Result.fail("游戏已开始，局内无法进行大厅队伍管理");
     }
@@ -253,7 +253,7 @@ public final class TeamManager {
         } else {
             out.append(colored("（队伍已满）", ChatFormatting.GRAY));
         }
-        for (ServerPlayer receiver : leader.server.getPlayerList().getPlayers()) {
+        for (ServerPlayer receiver : com.paimeng.battleroyale.match.RoomManager.players(leader.server)) {
             receiver.displayClientMessage(out, false);
         }
         return Result.ok("已向全服发送队伍招募。");
@@ -414,7 +414,7 @@ public final class TeamManager {
 
     private void broadcastToTeam(Team team, MinecraftServer server, String message) {
         if (server == null) return;
-        for (ServerPlayer member : server.getPlayerList().getPlayers()) {
+        for (ServerPlayer member : com.paimeng.battleroyale.match.RoomManager.players(server)) {
             if (team.contains(member.getUUID())) member.displayClientMessage(BrText.of(message), false);
         }
     }

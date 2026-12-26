@@ -1,4 +1,5 @@
 package com.paimeng.battleroyale.network;
+import com.paimeng.battleroyale.match.RoomManager;
 
 import com.paimeng.battleroyale.BattleRoyaleMod;
 import com.paimeng.battleroyale.team.PingType;
@@ -30,7 +31,7 @@ import java.util.UUID;
  *
  * <p>包体格式（两边字段顺序必须一模一样）：
  * <pre>
- * ping（C2S）     ：x double | y double | z double | 类型 VarInt（0=WAYPOINT 1=ENEMY）
+ * ping（C2S）     ：x double | y double | z double | 类型 VarInt | fromMap bool（地图点击豁免距离）
  * ping_show（S2C）：x double | y double | z double | 类型 VarInt | 发起者队内编号 VarInt
  *                   | 发起者 UUID（两个 long）| 发起者名字 String（上限 16）
  * </pre>
@@ -57,21 +58,33 @@ public final class PingSync {
                        int memberNumber, UUID initiatorUuid, String initiatorName) {
     }
 
-    /** C2S 请求的解析结果。 */
-    public record PingRequest(double x, double y, double z, PingType type) {
+    /** C2S 请求的解析结果。fromMap=true 表示来自地图点击（服务端豁免距离校验）。 */
+    public record PingRequest(double x, double y, double z, PingType type, boolean fromMap) {
     }
 
     // ------------------------------------------------------------------
     // 客户端 → 服务端
     // ------------------------------------------------------------------
 
-    /** 客户端 → 服务端的一条标点请求包（{@code PingClient} 发送用）。 */
+    /** 客户端 → 服务端的一条标点请求包（{@code PingClient} V 键路径，fromMap=false）。 */
     public static FriendlyByteBuf encodePingRequest(double x, double y, double z, PingType type) {
+        return encodePingRequest(x, y, z, type, false);
+    }
+
+    /**
+     * 客户端 → 服务端的一条标点请求包。
+     *
+     * @param fromMap 地图点击产生的标点（类型必须是 WAYPOINT，见 {@code MapPingClient}）：
+     *                服务端凭这个标志豁免 128 格距离校验；V 键路径恒传 false
+     */
+    public static FriendlyByteBuf encodePingRequest(double x, double y, double z, PingType type,
+                                                    boolean fromMap) {
         FriendlyByteBuf buf = PacketByteBufs.create();
         buf.writeDouble(x);
         buf.writeDouble(y);
         buf.writeDouble(z);
         buf.writeVarInt(type.id());
+        buf.writeBoolean(fromMap);
         return buf;
     }
 
@@ -84,7 +97,9 @@ public final class PingSync {
         if (type == null) {
             throw new IllegalArgumentException("unknown ping type id");
         }
-        return new PingRequest(x, y, z, type);
+        // fromMap 标志是后加的尾字段：旧客户端的包没有这一字节，按 false（V 键路径）解析。
+        boolean fromMap = buf.isReadable() && buf.readBoolean();
+        return new PingRequest(x, y, z, type, fromMap);
     }
 
     // ------------------------------------------------------------------
@@ -109,7 +124,7 @@ public final class PingSync {
         if (team == null || server == null) {
             return;
         }
-        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+        for (ServerPlayer player : RoomManager.players(server)) {
             if (team.contains(player.getUUID()) && ServerPlayNetworking.canSend(player, SHOW_CHANNEL_ID)) {
                 // 每个玩家独立一份 ByteBuf，避免复用/引用计数问题。
                 ServerPlayNetworking.send(player, SHOW_CHANNEL_ID,
@@ -128,7 +143,7 @@ public final class PingSync {
         if (memberIds == null || memberIds.isEmpty() || server == null) {
             return;
         }
-        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+        for (ServerPlayer player : RoomManager.players(server)) {
             if (!memberIds.contains(player.getUUID()) || !ServerPlayNetworking.canSend(player, SHOW_CHANNEL_ID)) {
                 continue;
             }

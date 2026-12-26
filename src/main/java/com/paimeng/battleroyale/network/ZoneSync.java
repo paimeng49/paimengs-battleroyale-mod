@@ -1,4 +1,5 @@
 package com.paimeng.battleroyale.network;
+import com.paimeng.battleroyale.match.RoomManager;
 
 import com.paimeng.battleroyale.BattleRoyaleMod;
 import com.paimeng.battleroyale.game.GameRules;
@@ -49,8 +50,8 @@ public final class ZoneSync {
     private static final int IDLE_KEEPALIVE_INTERVAL_TICKS = GameRules.TICKS_PER_SECOND;
     private static final int ACTIVE_SYNC_INTERVAL_TICKS = 5;
 
-    private static int idleKeepaliveTicks = 0;
-    private static int activeSyncTicks = 0;
+
+
 
     private ZoneSync() {
     }
@@ -64,7 +65,7 @@ public final class ZoneSync {
         if (server == null) {
             return;
         }
-        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+        for (ServerPlayer player : RoomManager.players(server)) {
             sendTo(player);
         }
     }
@@ -77,18 +78,18 @@ public final class ZoneSync {
         if (server == null) {
             return;
         }
-        if (ZoneManager.INSTANCE.anyActive()) {
-            idleKeepaliveTicks = 0;
-            if (++activeSyncTicks >= ACTIVE_SYNC_INTERVAL_TICKS) {
-                activeSyncTicks = 0;
+        if (ZoneManager.current().anyActive()) {
+            RoomManager.current().idleKeepaliveTicks = 0;
+            if (++RoomManager.current().activeSyncTicks >= ACTIVE_SYNC_INTERVAL_TICKS) {
+                RoomManager.current().activeSyncTicks = 0;
                 syncNow(server);       // 客户端按进度插值，5 tick 一次足够平滑
             }
             return;
         }
-        activeSyncTicks = 0;
-        if (idleKeepaliveTicks-- <= 0) {
+        RoomManager.current().activeSyncTicks = 0;
+        if (RoomManager.current().idleKeepaliveTicks-- <= 0) {
             syncNow(server);
-            idleKeepaliveTicks = IDLE_KEEPALIVE_INTERVAL_TICKS;
+            RoomManager.current().idleKeepaliveTicks = IDLE_KEEPALIVE_INTERVAL_TICKS;
         }
     }
 
@@ -97,7 +98,7 @@ public final class ZoneSync {
         if (player == null || !ServerPlayNetworking.canSend(player, CHANNEL_ID)) {
             return;
         }
-        ZoneManager.ZoneRuntime zone = ZoneManager.INSTANCE.runtimeAt(player.level().dimension());
+        ZoneManager.ZoneRuntime zone = ZoneManager.current().runtimeAt(player.level().dimension());
         ZoneSnapshot snapshot = zone == null ? ZoneSnapshot.idle() : zone.snapshot();
         // [r198 协议 v3] 逐玩家注入圈外 DPS：与服务端 applyZoneDamage 的每秒步进同口径
         // （实际最大血量 / 本阶段 TTK）；phaseZero（还没开始掉血）时快照里 ttk=0，DPS 同步为 0。

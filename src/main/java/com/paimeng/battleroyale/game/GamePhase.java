@@ -4,7 +4,7 @@ package com.paimeng.battleroyale.game;
  * 大逃杀游戏阶段。纯 Java 枚举，不依赖 Minecraft，升级到高版本时原样可用。
  *
  * <pre>
- * WAITING --/paimengmods br start--> PREPARING --倒计时结束--> RUNNING --胜者产生/超时/停止--> ENDED --结算展示结束--> WAITING
+ * WAITING --/paimengmods manager start（或人数达标自动）--> PREPARING --倒计时结束--> RUNNING --胜者产生/超时/停止--> ENDED --结算展示结束--> WAITING
  * WAITING --热身倒计时结束--> FLIGHT（航线阶段）
  * </pre>
  */
@@ -50,7 +50,7 @@ public enum GamePhase {
         return this == RESETTING;
     }
 
-    /** 是否算“一局还没结束”的状态（用于 /paimengmods br stop 的判断）。 */
+    /** 是否算“一局还没结束”的状态（用于 /paimengmods manager stop 的判断）。 */
     public boolean isActiveMatch() {
         return this == PREPARING || this == FLIGHT || this == RUNNING;
     }

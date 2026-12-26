@@ -1,4 +1,5 @@
 package com.paimeng.battleroyale.network;
+import com.paimeng.battleroyale.match.RoomManager;
 
 import com.paimeng.battleroyale.BattleRoyaleMod;
 import com.paimeng.battleroyale.game.GameManager;
@@ -46,62 +47,62 @@ public final class TeammatePosSync {
     private static final int HEARTBEAT_LOG_TICKS = 100;
 
     /** 服务端 tick 计数（主线程独占，无需同步）。 */
-    private static int tickCounter = 0;
+
 
     /** 上一 tick 是否处于“该发坐标”的阶段：离开时补发一次空包收尾。 */
-    private static boolean wasSending = false;
+
 
     // [r143] 排障计数：本轮发送期内累计发出的包数 / 条目数（阶段切换时归零）。
-    private static long sentPackets = 0;
-    private static long sentEntries = 0;
+
+
 
     private TeammatePosSync() {
     }
 
     /** 由主类挂到 {@code ServerTickEvents.END_SERVER_TICK}。 */
     public static void tick(MinecraftServer server) {
-        if (server == null || !MatchTeamManager.INSTANCE.isActive()) {
-            if (wasSending) {
+        if (server == null || !MatchTeamManager.current().isActive()) {
+            if (RoomManager.current().wasSending) {
                 BattleRoyaleMod.LOGGER.info("[BR-MINIMAP] 队友坐标同步停止（队伍组已解散），"
-                        + "本轮共发 {} 包 / {} 条坐标", sentPackets, sentEntries);
+                        + "本轮共发 {} 包 / {} 条坐标", RoomManager.current().sentPackets, RoomManager.current().sentEntries);
             }
-            wasSending = false;
+            RoomManager.current().wasSending = false;
             return;
         }
-        GamePhase phase = GameManager.INSTANCE.getPhase();
+        GamePhase phase = GameManager.current().getPhase();
         boolean sending = phase == GamePhase.FLIGHT || phase == GamePhase.RUNNING;
         if (!sending) {
-            if (wasSending) {
+            if (RoomManager.current().wasSending) {
                 BattleRoyaleMod.LOGGER.info("[BR-MINIMAP] 队友坐标同步停止（阶段={}），"
                         + "本轮共发 {} 包 / {} 条坐标；已补发清屏空包",
-                        phase, sentPackets, sentEntries);
+                        phase, RoomManager.current().sentPackets, RoomManager.current().sentEntries);
                 broadcastClear(server);
             }
-            wasSending = false;
+            RoomManager.current().wasSending = false;
             return;
         }
-        if (!wasSending) {
-            wasSending = true;
-            sentPackets = 0;
-            sentEntries = 0;
-            int teamCount = MatchTeamManager.INSTANCE.teams().size();
-            int playerCount = MatchTeamManager.INSTANCE.assignedPlayerIds().size();
+        if (!RoomManager.current().wasSending) {
+            RoomManager.current().wasSending = true;
+            RoomManager.current().sentPackets = 0;
+            RoomManager.current().sentEntries = 0;
+            int teamCount = MatchTeamManager.current().teams().size();
+            int playerCount = MatchTeamManager.current().assignedPlayerIds().size();
             BattleRoyaleMod.LOGGER.info("[BR-MINIMAP] 队友坐标同步开始：阶段={}，队伍 {} 支 / 参赛 {} 人，"
                     + "每 {} tick 给每队全员定向发本队坐标快照",
                     phase, teamCount, playerCount, SEND_INTERVAL_TICKS);
         }
-        tickCounter++;
-        if (tickCounter % SEND_INTERVAL_TICKS != 0) {
+        RoomManager.current().tickCounter++;
+        if (RoomManager.current().tickCounter % SEND_INTERVAL_TICKS != 0) {
             return;
         }
-        for (MatchTeam team : MatchTeamManager.INSTANCE.teams()) {
+        for (MatchTeam team : MatchTeamManager.current().teams()) {
             sendToTeam(team, server);
         }
         // [r143] 心跳：每 5 秒一行，实机看日志就能确认“服务端到底有没有在发”。
-        if (tickCounter % HEARTBEAT_LOG_TICKS == 0) {
+        if (RoomManager.current().tickCounter % HEARTBEAT_LOG_TICKS == 0) {
             BattleRoyaleMod.LOGGER.info("[BR-MINIMAP] 发包心跳：阶段={}，累计 {} 包 / {} 条坐标，"
-                    + "队伍 {} 支", phase, sentPackets, sentEntries,
-                    MatchTeamManager.INSTANCE.teams().size());
+                    + "队伍 {} 支", phase, RoomManager.current().sentPackets, RoomManager.current().sentEntries,
+                    MatchTeamManager.current().teams().size());
         }
     }
 
@@ -109,7 +110,7 @@ public final class TeammatePosSync {
     private static void sendToTeam(MatchTeam team, MinecraftServer server) {
         List<TeammatePosPayload.Entry> entries = new ArrayList<>(team.size());
         for (MatchTeam.Member member : team.membersSorted()) {
-            ServerPlayer player = server.getPlayerList().getPlayer(member.playerId());
+            ServerPlayer player = RoomManager.player(server, member.playerId());
             if (player == null) {
                 continue; // 掉线成员不占图标（重连即回大厅，不会再进本局）
             }
@@ -121,13 +122,13 @@ public final class TeammatePosSync {
             }
             entries.add(new TeammatePosPayload.Entry(member.playerId(), member.squadIndex(),
                     player.getX(), player.getZ(),
-                    MatchTeamManager.INSTANCE.matchStatusOf(member.playerId())));
+                    MatchTeamManager.current().matchStatusOf(member.playerId())));
         }
-        sentPackets++;
-        sentEntries += entries.size();
+        RoomManager.current().sentPackets++;
+        RoomManager.current().sentEntries += entries.size();
         TeammatePosPayload payload = new TeammatePosPayload(entries);
         for (MatchTeam.Member member : team.membersSorted()) {
-            sendTo(server.getPlayerList().getPlayer(member.playerId()), payload);
+            sendTo(RoomManager.player(server, member.playerId()), payload);
         }
     }
 
@@ -145,7 +146,7 @@ public final class TeammatePosSync {
 
     /** 本局销毁 / 阶段离开时定向清屏（发给全部本队参赛者，含已回大厅的原成员）。 */
     public static void broadcastClear(MinecraftServer server) {
-        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+        for (ServerPlayer player : RoomManager.players(server)) {
             sendTo(player, TeammatePosPayload.empty());
         }
     }

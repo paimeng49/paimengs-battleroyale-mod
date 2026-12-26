@@ -1,4 +1,5 @@
 package com.paimeng.battleroyale.network;
+import com.paimeng.battleroyale.match.RoomManager;
 
 import com.paimeng.battleroyale.BattleRoyaleMod;
 import net.fabricmc.fabric.api.networking.v1.PacketByteBufs;
@@ -19,7 +20,7 @@ public final class DownedSync {
 
     public static void broadcast(MinecraftServer server, DownedSyncPayload payload) {
         if (server == null || payload == null) return;
-        for (ServerPlayer player : server.getPlayerList().getPlayers()) sendTo(player, payload);
+        for (ServerPlayer player : RoomManager.players(server)) sendTo(player, payload);
     }
 
     public static void sendTo(ServerPlayer player, DownedSyncPayload payload) {

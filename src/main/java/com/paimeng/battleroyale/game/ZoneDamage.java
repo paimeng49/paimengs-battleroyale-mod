@@ -46,8 +46,8 @@ public final class ZoneDamage {
      * 数据包顶掉）时退回原版 {@code generic}——仅影响死亡文案，累加器 + 扣血前
      * 清无敌帧（{@code ZoneRuntime#clearKnockbackAndFrames}）保证机制表现一致。
      */
-    public static DamageSource source(ServerPlayer player) {
-        Registry<DamageType> registry = player.server.registryAccess().registryOrThrow(Registries.DAMAGE_TYPE);
+    public static DamageSource source(net.minecraft.world.entity.LivingEntity player) {
+        Registry<DamageType> registry = player.level().registryAccess().registryOrThrow(Registries.DAMAGE_TYPE);
         Holder<DamageType> holder = registry.getHolder(ZONE_DAMAGE).orElse(null);
         return holder != null ? new DamageSource(holder) : player.damageSources().generic();
     }

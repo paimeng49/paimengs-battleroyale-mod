@@ -50,16 +50,43 @@ public class GameMap {
     public double flightSpeed = 4.0;
     /**
      * [BR-MATCHTEAM 模块一] 本局允许的最大队伍数（2~25，默认 25）。
-     * WAITING 阶段的开局门槛看的就是它：独立队伍数达到 maxTeams
-     * （或管理员强制开局）才进入下一阶段。
+     * 决定动态人数上限（maxTeams × maxTeamSize）与 MatchTeam 分配校验；
+     * WAITING 阶段的自动开局门槛已由独立队伍数改为
+     * {@link #requiredPlayersToStart}（等待区总人数，管理员强制开局除外）。
      */
+    public int maxRooms = 1;
+    public transient int runningRooms;
     public int maxTeams = DEFAULT_MAX_TEAMS;
+    /**
+     * [BR-WARMUP-CFG] 热身（PREPARING 准备阶段）倒计时秒数：10 ~ 1800，默认 300。
+     * 自动开局与管理员强开都读取本值，替换旧版写死的 300 秒。
+     * 读盘 / 落盘 / 收编辑包都过 {@link #normalizeMatchLimits()}（坏值夹回区间）。
+     */
+    public int warmupSeconds = DEFAULT_WARMUP_SECONDS;
+    /**
+     * [BR-WARMUP-CFG] 自动开启热身倒计时的最低等待人数门槛（默认 16）。
+     * 等待区总人数 ≥ 本值即进入 PREPARING 并起倒计时；恒被治理为
+     * ≥ 1 且不大于 {@link #getMaxPlayers()}（填超了自动钳回总上限）。
+     * 管理员 {@code manager start} 强制开局无视本门槛。
+     */
+    public int requiredPlayersToStart = DEFAULT_REQUIRED_PLAYERS_TO_START;
+    /**
+     * [BR-REDZONE 模块一] 轰炸区半径（格，20 ~ 150，默认 50）。
+     * 服务端 {@code zone.RedZoneManager} 选点时按此半径做弱排水与炸弹散布，
+     * 客户端地图红圈图层也画这个半径。读盘 / 落盘 / 收编辑包都过
+     * {@link #normalizeMatchLimits()}（坏值夹回区间）。
+     */
+    public int redZoneRadius = DEFAULT_RED_ZONE_RADIUS;
+    /**
+     * [BR-REDZONE 模块一] 轰炸区触发间隔（秒，30 ~ 600，默认 120）。
+     * RUNNING 阶段每次间隔跑满触发一轮 30 秒轰炸；填 0 以下按默认值处理。
+     */
+    public int redZoneIntervalSeconds = DEFAULT_RED_ZONE_INTERVAL_SECONDS;
     /**
      * [BR-MATCHTEAM 模块一] 每队最大人数（1~4，默认 4）。
      * 开局匹配（补位 / 合并 / 新建队）全部按这个上限执行。
      */
     public int maxTeamSize = DEFAULT_MAX_TEAM_SIZE;
-    public int maxRooms = 1;
     public int teamLimit = 4;
     /**
      * [BR-LOOT 模块一] 普通物资池。配置语法：
@@ -133,8 +160,21 @@ public class GameMap {
         // [r148 TTK 模型] 地图级圈外淘汰时间（秒，double）随副本一起走。
         copy.zoneTtkSeconds = zoneTtkSeconds;
         copy.flightSpeed = flightSpeed;
+        copy.runningRooms = runningRooms;
         copy.maxTeams = maxTeams;
         copy.maxTeamSize = maxTeamSize;
+        // [BR-WARMUP-CFG] 热身倒计时与开局人数门槛随副本一起走。
+        copy.warmupSeconds = warmupSeconds;
+        copy.requiredPlayersToStart = requiredPlayersToStart;
+        // [BR-REDZONE 模块一] 轰炸区配置随副本一起走。
+        copy.maxBotFill = maxBotFill;
+        copy.copyMode(this);
+        copy.copyTeamSpawns(this);
+        copy.copyShopPoints(this);
+        copy.copyWeather(this);
+        copy.botWaveIntervalSeconds = botWaveIntervalSeconds; // [BR-BOT-WAVE]
+        copy.redZoneRadius = redZoneRadius;
+        copy.redZoneIntervalSeconds = redZoneIntervalSeconds;
         copy.maxRooms = maxRooms;
         copy.teamLimit = teamLimit;
         copy.lootPool = lootPool;
@@ -207,6 +247,24 @@ public class GameMap {
     public static final int MIN_MAX_TEAM_SIZE = 1;
     public static final int MAX_MAX_TEAM_SIZE = 4;
     public static final int DEFAULT_MAX_TEAM_SIZE = 4;
+    /** [BR-WARMUP-CFG] warmupSeconds 合法区间与默认值（10 秒 ~ 30 分钟，默认 5 分钟）。 */
+    public static final int MIN_WARMUP_SECONDS = 10;
+    public static final int MAX_WARMUP_SECONDS = 1800;
+    public static final int DEFAULT_WARMUP_SECONDS = 300;
+    /** [BR-WARMUP-CFG] requiredPlayersToStart 默认值（下限恒为 1，上限 = getMaxPlayers()）。 */
+    public static final int DEFAULT_REQUIRED_PLAYERS_TO_START = 16;
+    /** [BR-REDZONE 模块一] redZoneRadius 合法区间与默认值（20 ~ 150 格，默认 50）。 */
+    public static final int MIN_RED_ZONE_RADIUS = 20;
+    public static final int MAX_RED_ZONE_RADIUS = 150;
+    public static final int DEFAULT_RED_ZONE_RADIUS = 50;
+    /** [BR-REDZONE 模块一] redZoneIntervalSeconds 合法区间与默认值（30 ~ 600 秒，默认 120）。 */
+    public static final int MIN_RED_ZONE_INTERVAL_SECONDS = 30;
+    public static final int MAX_RED_ZONE_INTERVAL_SECONDS = 600;
+    public static final int DEFAULT_RED_ZONE_INTERVAL_SECONDS = 120;
+    /** [BR-BOT-WAVE] botWaveIntervalSeconds 合法区间与默认值（10 ~ 600 秒，默认 30）。 */
+    public static final int MIN_BOT_WAVE_SECONDS = 10;
+    public static final int MAX_BOT_WAVE_SECONDS = 600;
+    public static final int DEFAULT_BOT_WAVE_SECONDS = 30;
 
     /** 物资刷新与空投的合法配置区间。 */
     public static final int MIN_MAX_LOOT_BOXES = 1;
@@ -242,8 +300,163 @@ public class GameMap {
      * [BR-MATCHTEAM] 把 maxTeams / maxTeamSize 治理成合法值：
      * 旧地图 JSON 缺字段（Gson 保留初始值）/ 手改越界 / 0 负数一律夹回区间。
      * 读盘 / 落盘 / 收编辑包时都调用。
+     *
+     * <p>[BR-WARMUP-CFG] 同一道闸顺带治理热身配置：
+     * {@link #warmupSeconds} 夹回 10 ~ 1800 秒（坏值回默认 300）；
+     * {@link #requiredPlayersToStart} 保证 ≥ 1 且<b>不大于总人数上限</b>——
+     * 先治理完 maxTeams / maxTeamSize 再钳制，保证比较基准是合法容量。
      */
+    public int maxBotFill = 0;
+
+    /**
+     * [BR-BOT-WAVE] 重试池人机补刷的触发间隔（秒）：每波之间再随机加最多一半的浮动，
+     * 防止卡整点。旧 JSON 缺字段时 Gson 保留初始值；读盘 / 落盘 / 收包过治理闸。
+     */
+    public int botWaveIntervalSeconds = DEFAULT_BOT_WAVE_SECONDS;
+
+    public static final int DEFAULT_TDM_KILL_TARGET = 30;
+    public static final int MAX_TDM_KILL_TARGET = 1000;
+    public static final int DEFAULT_TDM_RESPAWN_DELAY = 3;
+    public static final int MAX_TDM_RESPAWN_DELAY = 60;
+    public static final int MAX_TDM_POOL_LENGTH = 4096;
+    public String modeId = "classic";
+    /** 模式包允许覆盖的参数；房间副本里是合并默认值后的结果。 */
+    public com.google.gson.JsonObject modeParams = new com.google.gson.JsonObject();
+    public static final int DEFAULT_TDM_TEAM_SIZE = 4;
+    public static final int MAX_TDM_TEAM_SIZE = 16;
+    public int tdmTeamSize = DEFAULT_TDM_TEAM_SIZE;
+    public int tdmBotFill = 0;
+    public int tdmRequiredPlayers = 2;
+    /** 客户端从服务端列表取得的状态，点位坐标仍仅由工具保存。 */
+    public transient int syncedRedSpawns, syncedBlueSpawns, syncedShops;
+    public int tdmKillTarget = DEFAULT_TDM_KILL_TARGET;
+    public int tdmRespawnDelay = DEFAULT_TDM_RESPAWN_DELAY;
+    /** 留空使用默认装备池；供团队竞技终端使用。 */
+    @com.google.gson.annotations.SerializedName(value = "tdmTerminalPool", alternate = "tdmWeaponPool")
+    public String tdmTerminalPool = "";
+
+    public static final int MAX_ASSAULT_LOADOUT = 8192;
+    public String assaultAttackerLoadout = "";
+    public String assaultDefenderLoadout = "";
+    public boolean defenderRespawn = false;
+    public boolean assaultAttackersNpcOnly = false;
+    public boolean assaultPlaySelfDeathSound = false;
+    public boolean assaultPlayDisconnectDeathSound = false;
+    /** 留空代表缺少自定义音效时静默；非空须为原版 SoundEvent ID。 */
+    public String assaultEliminationFallbackSound = "minecraft:entity.player.death";
+    public int assaultRespawnDelay = DEFAULT_TDM_RESPAWN_DELAY;
+    public ObjectiveArea assaultObjective;
+    /** 仅用于团队竞技和攻防；由服务端地图 JSON 配置。 */
+    public boolean botCanBreakBlocks = false;
+    public boolean botCanPlaceBlocks = true;
+
+    /** 两角都包含在据点内；运行时统一转换成半开区间。 */
+    public record ObjectiveArea(int minX, int minY, int minZ, int maxX, int maxY, int maxZ) {
+        public net.minecraft.world.phys.AABB bounds() {
+            return new net.minecraft.world.phys.AABB(minX, minY, minZ, maxX + 1.0, maxY + 1.0, maxZ + 1.0);
+        }
+        public boolean valid() { return minX <= maxX && minY <= maxY && minZ <= maxZ; }
+        public boolean contains(net.minecraft.core.BlockPos pos) {
+            return pos.getX() >= minX && pos.getX() <= maxX && pos.getY() >= minY && pos.getY() <= maxY
+                    && pos.getZ() >= minZ && pos.getZ() <= maxZ;
+        }
+    }
+
+    public static final int MAX_TEAM_SPAWNS = 16;
+    public List<TeamSpawnPoint> redSpawnPoints = new ArrayList<>();
+    public List<TeamSpawnPoint> blueSpawnPoints = new ArrayList<>();
+
+    public static final int MAX_SHOP_POINTS = 64;
+    /** 商店坐标仅由服务端工具和地图 JSON 管理，不随编辑器封包传输。 */
+    public List<ShopPoint> shopPoints = new ArrayList<>();
+
+    public record ShopPoint(int x, int y, int z) {
+        public net.minecraft.core.BlockPos pos() { return new net.minecraft.core.BlockPos(x, y, z); }
+    }
+
+    public void copyShopPoints(GameMap source) {
+        shopPoints = source.shopPoints == null ? new ArrayList<>() : new ArrayList<>(source.shopPoints.stream()
+                .filter(java.util.Objects::nonNull).distinct().limit(MAX_SHOP_POINTS).toList());
+    }
+
+    public record TeamSpawnPoint(int x, int y, int z) {
+        public net.minecraft.core.BlockPos pos() { return new net.minecraft.core.BlockPos(x, y, z); }
+    }
+
+    public void copyTeamSpawns(GameMap source) {
+        redSpawnPoints = teamSpawns(source.redSpawnPoints);
+        blueSpawnPoints = teamSpawns(source.blueSpawnPoints);
+    }
+
+    private static List<TeamSpawnPoint> teamSpawns(List<TeamSpawnPoint> input) {
+        return input == null ? new ArrayList<>() : new ArrayList<>(input.stream()
+                .filter(java.util.Objects::nonNull).distinct().limit(MAX_TEAM_SPAWNS).toList());
+    }
+    /** 旧地图兼容字段；读入时仅在 modeId 缺失时用于决定玩法。 */
+    public boolean enableFrozenMode = false;
+
+    public String effectiveModeId() {
+        return modeId == null || modeId.isBlank() ? (enableFrozenMode ? "frozen" : "classic") : modeId.trim();
+    }
+
+    public boolean isFrozenMode() { return "frozen".equals(effectiveModeId()); }
+
+    public void copyMode(GameMap source) {
+        modeParams = source.modeParams == null ? new com.google.gson.JsonObject() : source.modeParams.deepCopy();
+        modeId = source.effectiveModeId();
+        enableFrozenMode = isFrozenMode();
+        tdmTeamSize = source.getTdmTeamSize();
+        tdmBotFill = source.getTdmBotFill();
+        tdmRequiredPlayers = Math.max(1, Math.min(2 * tdmTeamSize, source.tdmRequiredPlayers));
+        syncedRedSpawns = source.syncedRedSpawns;
+        syncedBlueSpawns = source.syncedBlueSpawns;
+        syncedShops = source.syncedShops;
+        tdmKillTarget = source.tdmKillTarget <= 0 ? DEFAULT_TDM_KILL_TARGET
+                : Math.min(MAX_TDM_KILL_TARGET, source.tdmKillTarget);
+        tdmRespawnDelay = source.tdmRespawnDelay <= 0 ? DEFAULT_TDM_RESPAWN_DELAY
+                : Math.min(MAX_TDM_RESPAWN_DELAY, source.tdmRespawnDelay);
+        String pool = com.paimeng.battleroyale.game.LootPoolParser.cleanConfiguration(source.tdmTerminalPool);
+        tdmTerminalPool = pool.length() <= MAX_TDM_POOL_LENGTH ? pool : "";
+        assaultAttackerLoadout = cleanAssaultLoadout(source.assaultAttackerLoadout);
+        assaultDefenderLoadout = cleanAssaultLoadout(source.assaultDefenderLoadout);
+        defenderRespawn = source.defenderRespawn;
+        assaultAttackersNpcOnly = source.assaultAttackersNpcOnly;
+        assaultPlaySelfDeathSound = source.assaultPlaySelfDeathSound;
+        assaultPlayDisconnectDeathSound = source.assaultPlayDisconnectDeathSound;
+        String sound = source.assaultEliminationFallbackSound;
+        assaultEliminationFallbackSound = sound == null || sound.length() > 128 ? "" : sound.trim();
+        assaultRespawnDelay = Math.max(1, Math.min(MAX_TDM_RESPAWN_DELAY, source.assaultRespawnDelay));
+        assaultObjective = source.assaultObjective;
+        botCanBreakBlocks = source.botCanBreakBlocks;
+        botCanPlaceBlocks = source.botCanPlaceBlocks;
+    }
+    private static String cleanAssaultLoadout(String text) {
+        if (text == null || text.length() > MAX_ASSAULT_LOADOUT) return "";
+        String cleaned = com.paimeng.battleroyale.game.LootPoolParser.cleanConfiguration(text);
+        return cleaned.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > MAX_ASSAULT_LOADOUT ? "" : cleaned;
+    }
+
+    public int blizzardCount = 2;
+    public int blizzardDurationSeconds = 180;
+    /** 极寒模式下每次晴天（两场暴风雪之间）的持续秒数，默认 180；旧 JSON 缺字段时 Gson 保留初始值。 */
+    public int clearWeatherDurationSeconds = 180;
+
+    public void copyWeather(GameMap source) {
+        blizzardCount = Math.max(1, Math.min(10, source.blizzardCount));
+        blizzardDurationSeconds = Math.max(30, Math.min(600, source.blizzardDurationSeconds));
+        clearWeatherDurationSeconds = Math.max(30, Math.min(600, source.clearWeatherDurationSeconds));
+    }
+
     public void normalizeMatchLimits() {
+        copyWeather(this);
+        maxBotFill = Math.max(0, Math.min(100, maxBotFill));
+        // [BR-BOT-WAVE] 坏值（0 / 负）回默认 30 秒，越界夹回 10 ~ 600 秒。
+        if (botWaveIntervalSeconds <= 0) {
+            botWaveIntervalSeconds = DEFAULT_BOT_WAVE_SECONDS;
+        }
+        botWaveIntervalSeconds = Math.min(MAX_BOT_WAVE_SECONDS,
+                Math.max(MIN_BOT_WAVE_SECONDS, botWaveIntervalSeconds));
+        maxRooms = Math.min(8, Math.max(1, maxRooms));
         if (maxTeams < MIN_MAX_TEAMS || maxTeams > MAX_MAX_TEAMS) {
             maxTeams = maxTeams <= 0 ? DEFAULT_MAX_TEAMS
                     : Math.min(MAX_MAX_TEAMS, Math.max(MIN_MAX_TEAMS, maxTeams));
@@ -252,6 +465,35 @@ public class GameMap {
             maxTeamSize = maxTeamSize <= 0 ? DEFAULT_MAX_TEAM_SIZE
                     : Math.min(MAX_MAX_TEAM_SIZE, Math.max(MIN_MAX_TEAM_SIZE, maxTeamSize));
         }
+        // [BR-WARMUP-CFG] 热身倒计时：0 / 负数 / 离谱小值回默认，越界夹回 10 ~ 1800 秒。
+        if (warmupSeconds <= 0) {
+            warmupSeconds = DEFAULT_WARMUP_SECONDS;
+        }
+        warmupSeconds = Math.min(MAX_WARMUP_SECONDS,
+                Math.max(MIN_WARMUP_SECONDS, warmupSeconds));
+        // [BR-WARMUP-CFG] 开局人数门槛：下限 1；上限 = 本图动态人数上限（填超自动钳回）。
+        requiredPlayersToStart = Math.min(maxTeams * maxTeamSize,
+                Math.max(1, requiredPlayersToStart));
+        // [BR-REDZONE 模块一] 轰炸区半径与触发间隔：坏值（0 / 负 / 离谱）回默认，越界夹回区间。
+        normalizeRedZone();
+    }
+
+    /**
+     * [BR-REDZONE 模块一] 把 {@link #redZoneRadius} / {@link #redZoneIntervalSeconds}
+     * 治理成合法值：半径夹回 20 ~ 150 格（≤ 0 回默认 50），
+     * 间隔夹回 30 ~ 600 秒（≤ 0 回默认 120）。读盘 / 落盘 / 收编辑包都过这里。
+     */
+    public void normalizeRedZone() {
+        if (redZoneRadius <= 0) {
+            redZoneRadius = DEFAULT_RED_ZONE_RADIUS;
+        }
+        redZoneRadius = Math.min(MAX_RED_ZONE_RADIUS,
+                Math.max(MIN_RED_ZONE_RADIUS, redZoneRadius));
+        if (redZoneIntervalSeconds <= 0) {
+            redZoneIntervalSeconds = DEFAULT_RED_ZONE_INTERVAL_SECONDS;
+        }
+        redZoneIntervalSeconds = Math.min(MAX_RED_ZONE_INTERVAL_SECONDS,
+                Math.max(MIN_RED_ZONE_INTERVAL_SECONDS, redZoneIntervalSeconds));
     }
 
     /**
@@ -265,7 +507,36 @@ public class GameMap {
      * {@link #normalizeMatchLimits()}，所以乘积必然落在 2~100 的合法区间，
      * Math.max(1, ...) 只是对未经治理的临时对象兜底）。
      */
+    public boolean isTeamDeathmatch() {
+        var pack = com.paimeng.battleroyale.game.mode.ModepackManager.get(effectiveModeId());
+        return "tdm".equals(effectiveModeId()) || (pack != null && "tdm".equals(pack.handler().modeId()));
+    }
+
+    public boolean isAssault() {
+        var pack = com.paimeng.battleroyale.game.mode.ModepackManager.get(effectiveModeId());
+        return "assault".equals(effectiveModeId()) || (pack != null && "assault".equals(pack.handler().modeId()));
+    }
+
+    public boolean usesRedBlueTeams() { return isTeamDeathmatch() || isAssault(); }
+
+    public int startPlayerMinimum() {
+        if (isAssault()) return Math.max(assaultAttackersNpcOnly || getAssaultBotFill() > 0 ? 1 : 2,
+                Math.min(tdmRequiredPlayers, getMaxPlayers()));
+        return isTeamDeathmatch() ? Math.max(1, Math.min(tdmRequiredPlayers, getMaxPlayers())) : requiredPlayersToStart;
+    }
+
+    public int getTdmTeamSize() {
+        return tdmTeamSize <= 0 ? DEFAULT_TDM_TEAM_SIZE : Math.min(MAX_TDM_TEAM_SIZE, tdmTeamSize);
+    }
+
+    public int getTdmBotFill() {
+        return Math.max(0, Math.min(2 * getTdmTeamSize() - 1, tdmBotFill));
+    }
+
+    public int getAssaultBotFill() { return getTdmBotFill(); }
+
     public int getMaxPlayers() {
-        return Math.max(1, maxTeams * maxTeamSize);
+        if (isAssault() && assaultAttackersNpcOnly) return getTdmTeamSize();
+        return usesRedBlueTeams() ? 2 * getTdmTeamSize() : Math.max(1, maxTeams * maxTeamSize);
     }
 }

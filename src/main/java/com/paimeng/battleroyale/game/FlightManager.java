@@ -1,4 +1,5 @@
 package com.paimeng.battleroyale.game;
+import com.paimeng.battleroyale.match.RoomManager;
 
 import com.paimeng.battleroyale.BattleRoyaleMod;
 import com.paimeng.battleroyale.map.GameMap;
@@ -74,7 +75,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * 一律挪回主线程 tick 里做（玩家离线后 {@code getPlayer} 返回 null 自然被剔除）。
  */
 public final class FlightManager {
-    public static final FlightManager INSTANCE = new FlightManager();
+    public static FlightManager current() { return RoomManager.service(FlightManager.class, FlightManager::new); }
 
     /** 需求指定的飞行高度（世界 Y=315，1.18 主世界建筑高度上限 320）。 */
     public static final double FLIGHT_HEIGHT = 315.0;
@@ -89,7 +90,7 @@ public final class FlightManager {
      * [BR-FLIGHT-SPEED] 取本局生效的飞机速度：地图配置合法就用配置值，
      * 坏值 / 没配过（旧地图）退回 {@link #BLOCKS_PER_TICK} 兜底。
      */
-    private static double effectiveFlightSpeed(GameMap map) {
+    public static double effectiveFlightSpeed(GameMap map) {
         double v = map == null ? 0.0 : map.flightSpeed;
         return Double.isFinite(v) && v >= GameMap.MIN_FLIGHT_SPEED && v <= GameMap.MAX_FLIGHT_SPEED
                 ? v : BLOCKS_PER_TICK;
@@ -196,7 +197,7 @@ public final class FlightManager {
         if (server == null) {
             return;
         }
-        for (ServerLevel world : server.getAllLevels()) {
+        for (ServerLevel world : RoomManager.levels(server)) {
             ResourceKey<Level> key = world.dimension();
             if (!GameWorldManager.isGameWorld(key)) {
                 continue;
@@ -249,6 +250,11 @@ public final class FlightManager {
                     flight.started ? flight.speed : 0.0,
                     flight.flightY);
         }
+        // [BR-AIRDROP-MAP] 空投航线同样要补发（LOOT 阶段重连的玩家：橙线 + 小地图橙点）。
+        // 放在最后发：空投与开场航线不会同时在飞，真要同时命中，空投（更新的状态）胜出。
+        AirdropManager.current().resendActiveRoute(player);
+        // [BR-AIRDROP-MARK] 60 秒锚定期内的空投落点标记同样要补发（重连/中途进图的玩家）。
+        AirdropManager.current().resendActiveMarkers(player);
     }
 
     /** 清除预告航线；取消倒计时时同步 active=false，避免客户端残留旧线。 */
@@ -277,7 +283,7 @@ public final class FlightManager {
         if (server == null) {
             return;
         }
-        for (ServerLevel world : server.getAllLevels()) {
+        for (ServerLevel world : RoomManager.levels(server)) {
             ResourceKey<Level> key = world.dimension();
             if (!GameWorldManager.isGameWorld(key)) {
                 continue;
@@ -343,9 +349,9 @@ public final class FlightManager {
         if (server == null) {
             return;
         }
-        if (GameManager.INSTANCE.getPhase() != GamePhase.FLIGHT) {
+        if (GameManager.current().getPhase() != GamePhase.FLIGHT) {
             if (!flights.isEmpty()) {
-                // 被 br stop 等手段中途掐掉：清标记 + 通知客户端收起航线
+                // 被 manager stop 等手段中途掐掉：清标记 + 通知客户端收起航线
                 endMatch(server);
             }
             return;
@@ -353,7 +359,7 @@ public final class FlightManager {
         if (flights.isEmpty()) {
             // 一条航线都没有（维度里没人 / 选区太小）：给 2 秒宽限后直接推进，状态机不死锁
             if (++idleTicks >= 2 * GameRules.TICKS_PER_SECOND) {
-                GameManager.INSTANCE.beginRunning(server);
+                GameManager.current().beginRunning(server);
             }
             return;
         }
@@ -410,7 +416,7 @@ public final class FlightManager {
         }
         if (flights.isEmpty()) {
             // 全部航线完成：收尾进 RUNNING（毒圈 / 统计由既有订阅自动接棒）
-            GameManager.INSTANCE.beginRunning(server);
+            GameManager.current().beginRunning(server);
         }
     }
 
@@ -419,7 +425,7 @@ public final class FlightManager {
         for (Iterator<UUID> it = gliding.iterator(); it.hasNext(); ) {
             UUID id = it.next();
             ServerPlayer player = server == null ? null
-                    : server.getPlayerList().getPlayer(id);
+                    : RoomManager.player(server, id);
             if (player == null) {
                 it.remove(); // 断线：下轮登录走 ensureCleanJoin
                 continue;
@@ -567,7 +573,7 @@ public final class FlightManager {
             if (pf.jumped || pf.landed) {
                 continue;
             }
-            ServerPlayer player = server.getPlayerList().getPlayer(entry.getKey());
+            ServerPlayer player = RoomManager.player(server, entry.getKey());
             if (player == null) {
                 continue; // 已离线：advancePlayers 会摘除条目
             }
@@ -675,7 +681,7 @@ public final class FlightManager {
             Map.Entry<UUID, PlayerFlight> entry = it.next();
             UUID id = entry.getKey();
             PlayerFlight pf = entry.getValue();
-            ServerPlayer player = server.getPlayerList().getPlayer(id);
+            ServerPlayer player = RoomManager.player(server, id);
             if (player == null || !player.isAlive()) {
                 flightInvincible.remove(id);
                 planeLocked.remove(id);
@@ -794,7 +800,7 @@ public final class FlightManager {
             }
         } else {
             for (UUID id : flight.players.keySet()) {
-                ServerPlayer player = server == null ? null : server.getPlayerList().getPlayer(id);
+                ServerPlayer player = server == null ? null : RoomManager.player(server, id);
                 if (player != null) {
                     FlightSync.sendRoute(player, false, flight.mapId, 0, 0, 0, 0, 0L, 0.0, 0.0);
                 }
@@ -812,14 +818,14 @@ public final class FlightManager {
             if (!gliding.contains(id)) {
                 flightInvincible.remove(id);
             }
-            ServerPlayer player = server == null ? null : server.getPlayerList().getPlayer(id);
+            ServerPlayer player = server == null ? null : RoomManager.player(server, id);
             if (player != null) {
                 // [BR-ROLLBACK] 任何异常收尾路径都兜底还原玩家状态：恢复可见、恢复重力；
                 // [BR-MTR] 连同豁免对（allowFlying / inTeleportationState）一起归还，幂等。
                 releaseVanillaCheckExemptions(player);
                 player.setNoGravity(false);
                 player.setInvisible(false);
-                // [BR-FLIGHT-VANISH] 航线收尾（FLIGHT→RUNNING / br stop / 全员落地）：
+                // [BR-FLIGHT-VANISH] 航线收尾（FLIGHT→RUNNING / manager stop / 全员落地）：
                 // 精准移除本模组挂上的原版隐身效果。
                 player.removeEffect(MobEffects.INVISIBILITY);
                 if (!gliding.contains(id)) {
@@ -834,7 +840,7 @@ public final class FlightManager {
         flight.players.clear();
     }
 
-    /** 对局中途被掐（br stop 等）：通知客户端收线并清所有航线状态。只在主线程调用。 */
+    /** 对局中途被掐（manager stop 等）：通知客户端收线并清所有航线状态。只在主线程调用。 */
     public void endMatch(MinecraftServer server) {
         for (Flight flight : flights) {
             broadcastEnded(server, server == null ? null : server.getLevel(flight.worldKey), flight);
@@ -854,7 +860,7 @@ public final class FlightManager {
         if (server == null) {
             return;
         }
-        for (ServerLevel world : server.getAllLevels()) {
+        for (ServerLevel world : RoomManager.levels(server)) {
             if (!GameWorldManager.isGameWorld(world.dimension())) {
                 continue;
             }
@@ -878,7 +884,7 @@ public final class FlightManager {
      * 核心，与终点强制踢人同一实现，不存在两条路径状态不一致的窗口。
      */
     public void handleParachute(ServerPlayer player) {
-        if (player == null || GameManager.INSTANCE.getPhase() != GamePhase.FLIGHT || !player.isAlive()) {
+        if (player == null || GameManager.current().getPhase() != GamePhase.FLIGHT || !player.isAlive()) {
             return;
         }
         Flight flight = flightOf(player.getUUID());
@@ -942,7 +948,7 @@ public final class FlightManager {
         // 生存模式登录时 vanilla 不主动重置该位，这里幂等 release 只在有记录时归还）。
         releaseVanillaCheckExemptions(player);
         boolean backMidFlight = server != null
-                && GameManager.INSTANCE.getPhase() == GamePhase.FLIGHT
+                && GameManager.current().getPhase() == GamePhase.FLIGHT
                 && GameWorldManager.isGameWorld(player.level().dimension())
                 && player.getY() > 200 && !player.onGround();
         sendPendingRoute(player);

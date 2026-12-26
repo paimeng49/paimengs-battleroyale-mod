@@ -9,7 +9,8 @@
   ],
   "environment": "*",
   "mixins": [
-    "battleroyale.mixins.json"
+    "battleroyale.mixins.json",
+    "battleroyale.tacz.mixins.json"
   ],
   "entrypoints": {
     "main": [

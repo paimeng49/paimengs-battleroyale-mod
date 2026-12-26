@@ -588,10 +588,17 @@ public final class MapThumbnailGenerator {
             default: {
                 BlockState state = chunk.getBlockState(pos);
                 net.minecraft.world.level.material.MapColor mapColor = state.getMapColor(chunk, pos);
-                if (mapColor == null || mapColor == net.minecraft.world.level.material.MapColor.NONE || mapColor.calculateRGBColor(net.minecraft.world.level.material.MapColor.Brightness.NORMAL) == 0) {
+                if (mapColor == null || mapColor == net.minecraft.world.level.material.MapColor.NONE) {
                     return COLOR_FALLBACK_GRAY;
                 }
-                return mapColor.calculateRGBColor(net.minecraft.world.level.material.MapColor.Brightness.NORMAL) & 0xFFFFFF;
+                // [BR-MAP-R229] 原版 calculateRGBColor 返回的是 ABGR 打包（0xFFBBGGRR，
+                // 红在最低位），必须拆包重装成标准 0xRRGGBB，否则红蓝互换（水显红）。
+                int packed = mapColor.calculateRGBColor(net.minecraft.world.level.material.MapColor.Brightness.NORMAL) & 0xFFFFFF;
+                int r = packed & 0xFF;
+                int g = (packed >>> 8) & 0xFF;
+                int b = (packed >>> 16) & 0xFF;
+                int rgb = (r << 16) | (g << 8) | b;
+                return rgb == 0 ? COLOR_FALLBACK_GRAY : rgb;
             }
         }
     }

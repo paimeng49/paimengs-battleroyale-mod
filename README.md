@@ -1,188 +1,217 @@
-# 大逃杀 (battleroyale)
+# Paimon's Battle Royale（派蒙的大逃杀）
 
-Minecraft **1.18.2 / Fabric** 模组：游戏状态机 + 毒圈收缩 + 毒圈能量墙渲染。
-显示名：大逃杀 ｜ 模组 ID：`battleroyale` ｜ 包名：`com.paimeng.battleroyale` ｜ Java 17
+Minecraft **1.20.1 / Fabric** 大逃杀玩法模组：在原版服务器里跑一整局「跳伞—搜物资—毒圈收缩—吃鸡」，
+并在同一套房间/地图框架上长出了 **经典大逃杀、极寒、团队竞技（TDM）、攻防** 四种对战模式，
+自带地图编辑器、全屏小地图、空投、击倒救援、人机、武器终端商店与差异化淘汰播报。
 
-已完成：状态机、自定义事件总线、`/paimengmods br` 指令、tick 驱动、**毒圈多阶段收缩**、
-**服务端→客户端状态同步**、**客户端蓝色能量墙**、**极简队伍系统 + 队友编号 HUD**、
-**快捷消息（`/paimengmods qc`，仅预设）**、**V 键标点系统（单击标地点 / 双击标敌人）**。
-撤离点、跳伞、GUI 后续再接——它们都通过订阅事件接入，不用改状态机或毒圈。
+- 模组 ID：`battleroyale` ｜ 包名：`com.paimeng.battleroyale`
+- 当前版本：`1.0.0-r291` ｜ 本仓库为自 1.18.2 版移植而来的 1.20.1 分支
+  （旧版完整工程保留在 `port-from/` 作参照，不参与编译）
 
-## 项目结构
+## 特性一览
 
-```
-build.gradle                        构建脚本（loom 1.10.5，勿改依赖版本）
-gradle.properties                   版本坐标（1.18.2 / yarn build 4 / loader 0.16.14 / fabric-api 0.77.0）
-settings.gradle
-src/main/resources/
-  fabric.mod.json                   模组元数据（id=battleroyale，入口=BattleRoyaleMod）
-src/main/java/com/paimeng/battleroyale/
-  BattleRoyaleMod.java              入口：注册事件订阅、指令、ServerTickEvents；毒圈播报订阅者
-  event/
-    EventBus.java                   自定义事件总线（纯 Java，跨版本可原样搬走）
-    GameStateChangedEvent.java      状态切换事件（record：from/to/globalTicks/server）
-    ZoneStageChangedEvent.java      毒圈阶段变化事件（record：stageIndex/phase/stage/圆心/半径/server）
-  game/
-    GamePhase.java                  WAITING / PREPARING / RUNNING / ENDED
-    GameManager.java                状态机核心，状态切换唯一出口 + 每 tick 检测
-    GameRules.java                  可调参数（倒计时、最少人数、最长对局等）
-  zone/                             ―― 毒圈模块 ――
-    ZonePhase.java                  毒圈小阶段 IDLE / WAIT / SHRINK / DONE
-    ZoneStage.java                  单阶段配置 record（等待、收缩时长、目标半径、圈外 dps）
-    ZoneStages.java                 静态默认阶段表 + 初始半径 + 伤害间隔（以后可换成读配置）
-    ZoneManager.java                毒圈核心：圆心+半径、阶段推进、线性收缩、圈外伤害结算
-  command/
-    CommandRoots.java               全模组指令命名空间唯一来源（/paimengmods + br）
-    BrCommand.java                  /paimengmods br join|leave|start|stop|team ...
-  config/                           ―― 本轮新增：服务端/客户端共用配置 ――
-    QuickChatStore.java             quickchat.json 预设列表读写（客户端快捷栏 + 服务端校验）
-  team/                             ―― 队伍 + 标点服务端 ――
-    Team.java                       队伍对象（队伍ID/队内编号 1-99/成员名单）
-    TeamManager.java                建队/邀请/接受/退队/断线清理 + 数据变化立即同步
-    TeamMessageSender.java          队伍消息发送公共出口（标点、快捷消息共用；经验拾取音效）
-    PingType.java                   ―― 本轮新增：标点类型枚举（WAYPOINT/ENEMY + 固定文案）――
-    PingService.java                ―― 本轮重写：标点服务端（冷却1s/距离≤128格/类型校验，固定消息广播队友）――
-  network/
-    ZoneSync.java                   毒圈快照同步包（battleroyale:zone_sync，服务端→客户端）
-    TeamSync.java / TeamSyncPayload.java  队伍快照同步包（battleroyale:team_sync）
-    TeamChat.java                   ―― 本轮重写：快捷消息 C2S（仅预设，只走队伍频道，无 all 广播）――
-    PingSync.java                   ―― 本轮重写：标点 C2S（坐标+类型，无文本）+ S2C（坐标+类型+发起人UUID）――
-  client/                           ―― 全部只在客户端加载 ――
-    BattleRoyaleModClient.java      客户端入口：收包、挂渲染、清状态、初始化快捷消息/标点
-    ClientZoneState.java            本地毒圈状态（圆心/半径/阶段），渲染只读它
-    ClientTeamState.java            本地队伍快照（HUD 只读它）
-    TeamHudRenderer.java            左上角队友列表（编号按队内编号固定标志色）
-    ZoneWallRenderer.java           蓝色能量墙（WorldRenderEvents.AFTER_TRANSLUCENT）
-    QuickChatConfig.java            客户端配置入口（委托 config.QuickChatStore）
-    QuickChatClient.java            /paimengmods qc 客户端指令（仅预设列表内消息可发送）
-    PingClient.java                 ―― 本轮重写：V 键单击(300ms 判定)/双击，射线 128 格，无指令 ――
-    ClientPingState.java            ―― 本轮重写：活动标点生命周期（ENEMY 10s / 自发 WAYPOINT 永久 / 队友 WAYPOINT 10s）――
-    MarkManager.java                ―― 本轮新增：小地图标记接口预留（addMapMark/removeMapMark，暂不渲染）――
-    PingRenderer.java               世界里的发光柱子标记（颜色=发起者队内编号，永久标记不渐隐）
-  util/
-    BrText.java                     文本/广播统一出口（版本隔离层，of()/mutable() 构造）
-```
+### 对局流程
+状态机驱动：`WAITING（大厅）→ PREPARING（准备）→ FLIGHT（航线）→ RUNNING（正局）→ ENDED（结算）→ RESETTING（清场）`。
+每局在独立游戏维度 `battleroyale_game:<地图ID>` 中进行，支持多房间并行、互不串扰；
+主世界只作大厅，比赛区块通过复制/动态加载（MTR）方案注入，局末自动清理、背包按原槽位返还。
 
-## 状态流转
+### 四种模式
+- **经典大逃杀**：缩圈（多阶段毒圈 + 蓝色能量墙）、空投、死亡宝箱、吃鸡播报。
+- **极寒**：失温机制、暖宝宝/炭烤猪排等御寒物资、专属 HUD 与生物群系渲染。
+- **团队竞技（TDM）**：红蓝阵营对推、武器自选终端 + 物资商店、无限备弹但正常换弹
+  （与 TaCZ 枪包软兼容，通过 mixin 注入弹匣/备弹逻辑，不装 TaCZ 也能进游戏）、
+  传送法阵死亡/复活特效、连杀播报（二连至超神）与复用经典淘汰播报的团队/个人计分。
+- **攻防模式**：红方进入据点即获胜；红方全灭则蓝方获胜。蓝方进入据点不结算。两方各用固定配装，不走航线、毒圈或空投；守方自动复活默认关闭。
 
-```
-WAITING --/paimengmods br start(≥2人)--> PREPARING --10s倒计时--> RUNNING --名单清空/超时20min br stop--> ENDED --15s展示--> WAITING
-                                              │
-                                              └--进入时 ZoneManager.start()，离开时 stop()
-```
+### 配置一张攻防地图
 
-```
-毒圈（仅 RUNNING 期间推进，由 ServerTickEvents.END_SERVER_TICK 驱动）：
-WAIT(等 waitTicks) → SHRINK(shrinkTicks 内线性收到目标半径) → 下一阶段 WAIT → ... → DONE(保持最终半径)
-每 20 tick 结算一次圈外伤害（伤害量 = 当前阶段每秒伤害）；每次阶段推进 publish ZoneStageChangedEvent。
-```
+1. 在地图编辑副本用红、蓝出生点工具标记两方安全落点。用「据点／保护区工具」右键两个角，把站立空间和要保护的建筑一起圈进立体选区，然后保存地图。潜行右键可清除据点。
+2. 在地图详情的「玩法选择」里选「攻防模式」。攻守固定配装可填 `minecraft:iron_sword || minecraft:shield |and| minecraft:bread 4`，所有组都会发放。留空或填错时使用基础装备。开启守方自动复活后，守方重生时会重新领装备。
+3. 设置出生岛后，让至少两名玩家分成两个可分别分配的参赛组进图。准备期间应在出生岛，开局才传到红蓝出生点。先让蓝方进入据点确认不结算，再让红方进入确认红方获胜；下一局淘汰全部红方，确认蓝方获胜。
 
-- 所有切换都会 `EventBus.publish(...)`，入口类里的默认订阅者负责日志 + 全服广播；
-  以后 GUI 画圈、倒计时 HUD 用 `EventBus.INSTANCE.subscribe(ZoneStageChangedEvent.class, ...)` 挂进来。
-- 圈外判定只看 X/Z 平面距离（`Math.hypot`），与玩家所在维度/Y 层无关；旁观/创造模式不参与掉血。
+攻防淘汰音效只在敌方击杀时播放，每次击杀在阵亡地点响一次，只发给同一房间维度内 64 格范围的玩家。音效文件缺失或无法加载时会记录警告，音效可静默，不影响开局。守方全歼攻方时，标题、聊天栏和服务端日志会显示从正式开局起算的防守耗时。
 
-## 默认毒圈节奏（写死在 ZoneStages.DEFAULT）
-
-| 阶段 | 等待 | 收缩用时 | 收到半径 | 圈外每秒伤害 |
-| --- | --- | --- | --- | --- |
-| 第一阶段 | 20s | 15s | 64 | 1 |
-| 第二阶段 | 15s | 15s | 40 | 2 |
-| 第三阶段 | 15s | 10s | 24 | 4 |
-| 第四阶段 | 10s | 10s | 12 | 6 |
-| 第五阶段 | 10s | 10s | 5 | 8 |
-| 终圈 | 10s | 10s | 0 | 12 |
-
-初始半径 96 米，全程约 4 分钟；改节奏只需改这张表。
-
-## 指令
-
-所有指令统一挂在根指令 `/paimengmods` 下，避免和别的模组撞名（撞名时后注册的会被前者吃掉）。
-字面量集中在 `command/CommandRoots.java`，改根名只需要改那一个文件。
-
-| 指令 | 谁能用 | 作用 |
-| --- | --- | --- |
-| `/paimengmods br join` | 玩家 | 加入大厅名单（RUNNING/ENDED 阶段禁止） |
-| `/paimengmods br leave` | 玩家 | 退出名单 |
-| `/paimengmods br start` | OP(等级2) | WAITING → PREPARING，10 秒后自动 RUNNING 并启动毒圈 |
-| `/paimengmods br stop` | OP(等级2) | 强制进入 ENDED（毒圈随之关闭），15 秒后自动回 WAITING |
-| `/paimengmods br team create` | 玩家 | 建队，自己当队长（队员 1 号） |
-| `/paimengmods br team invite <玩家名>` | 玩家 | 邀请在线玩家（玩家名 Tab 可补全） |
-| `/paimengmods br team accept` | 玩家 | 接受邀请 |
-| `/paimengmods br team leave` | 玩家 | 退队（队长退则编号最小的接任，最后一人退即解散） |
-| `/paimengmods br team list` | 玩家 | 列出 "编号 名字"，队长行尾标（队长） |
-| `/paimengmods qc` | 玩家(客户端) | 在聊天框列出当前快捷消息，每条可点击填入 |
-| `/paimengmods qc <消息>` | 玩家(客户端) | 把 `<消息>` 发到**队伍频道**（带 `[队伍 N][编号]` 前缀、正文绿色高亮 + 经验拾取音效）；**只允许预设列表内的消息**，否则拒绝并提示；没有队伍时只显示给自己并提示 |
-| `/paimengmods qc reload` | 玩家(客户端) | 改完 quickchat.json 后热加载，不用重启游戏 |
-
-旧的 `/br`、`/qc`、`/quickchat` 根指令已全部去掉，不再有别名。
-`/paimengmods ping` 与 `/paimengmods qc all` 已按需求**删除**：标点只通过 V 键触发，
-快捷消息不再提供全服广播。连的是没装本模组的服务器时，`qc` 会直接提示"服务器不支持"，
-不再退回原版聊天（避免绕过"仅预设 + 队伍频道"限制）。
-
-## 标点系统（V 键）
-
-标点 = "把我想让队友看的位置标出来"。**只有 V 一个键，按快慢区分两种标点**：
-
-| 操作 | 类型 | 队伍消息（写死，不可自定义） | 世界渲染 | 小地图标记 |
-| --- | --- | --- | --- | --- |
-| 单击 `V`（按下后 300ms 内没有第二下） | WAYPOINT | `玩家名：我标记了一处地点`（绿色高亮 + 经验拾取音效） | 自己发的：**永久**；队友发的：10 秒后消失 | **永久保留** |
-| 双击 `V`（两次按下间隔 <300ms） | ENEMY | `玩家名：发现敌人`（绿色高亮 + 经验拾取音效） | 10 秒后消失 | 10 秒后**彻底删除** |
-
-- 标记位置：客户端准星射线，最大 **128 格**；没指到方块时取射线终点。
-  服务端校验：同一玩家 1 秒冷却、水平距离 ≤128 格（+1 格余量）、坐标/类型脏数据直接丢弃。
-- 世界里的发光柱子颜色 = 发起者**队内编号的固定标志色**（1 黄、2 橙、3 蓝、4 绿）；
-  生命周期由客户端按"类型 + 是否自发"决定（S2C 包带发起者 UUID）。
-- 没队伍的玩家也能按 V：消息与标记只回自己，并提示"仅自己可见"。
-- **小地图接口已预留**（本轮不渲染小地图）：
-  `MarkManager.addMapMark(x, y, z, type, color)` 返回 markId，`MarkManager.removeMapMark(markId)` 删除；
-  WAYPOINT 在接口数据里永久、ENEMY 10 秒自动清除。以后接小地图只读 `MarkManager.activeMarks()`。
-
-## 快捷消息（仅预设）
-
-1. 按 `T` 打开聊天框，输入 `/paimengmods qc` 再敲一个空格 → 弹出预设消息列表；
-2. 继续打几个字（如 `/paimengmods qc 发`）会实时过滤（前缀、包含都算）；
-3. `↑` `↓` 方向键选中某条，按 `Tab` 确认 → 文本填入输入框；
-4. 再按 `回车` → 走模组通道 `battleroyale:quick_chat`，**只发队伍频道**；
-5. 输入的消息**不在预设列表里会被拒绝**，提示"只能发送预设的快捷消息"
-   （客户端先拦一次，服务端再按 `config/battleroyale/quickchat.json` 校验一次，防改包）。
-
-不打 `/paimengmods qc` 时正常打字，就是普通聊天，模组完全不拦。
-
-> 说明：1.18.2 原版的聊天建议框只对以 `/` 开头的文本生效（这是原版行为，
-> 不动 Mixin 绕不过去），所以快捷列表挂在 `/paimengmods qc` 指令参数上，列表、方向键、
-> Tab 补全全部复用原版 UI。
-
-**配置文件** `config/battleroyale/quickchat.json`（首次启动自动生成；专用服务器读服务器自己那份）：
-
-```json
-{
-  "messages": ["向安全区移动", "发现敌人", "需要支援", "这里有物资", "撤退"]
-}
-```
-
-改完文件游戏里 `/paimengmods qc reload` 即生效（客户端）。空行/重复/以 `/` 开头的条目会被自动过滤，
-上限 32 条；解析失败时保留当前列表并写日志，不会崩。
-
-## 升级到高版本时改哪里（预留说明）
-
-1. `BattleRoyaleMod.java`：`CommandRegistrationCallback` 在 1.19+ 变为
-   `command.v2`，回调多一个 `registryAccess` 参数（代码里已标注 `// [UPGRADE]`）。
-2. `BrText.java`：1.19.3+ 用 `Text.literal(s)` 替换 `new LiteralText(s)`；
-   1.20.5+ `sendMessage(Text, boolean)` 改名 `displayClientMessage`。
-3. `BrCommand.java`：1.19.4+ 建议把 `source.getPlayer()` 换成 `getPlayerOrThrow()`。
-4. `ZoneManager.java`：1.18.2 用常量 `DamageSource.MAGIC`；1.19+ 改
-   `server.getDamageSources().magic()`，1.20.1+ 改 `DamageTypes.MAGIC` 构造（已标 `[UPGRADE]`）。
-5. `QuickChatClient.java`：1.18.2 用 command-api **v1**（`ClientCommandManager.DISPATCHER` 直接注册）；
-   1.19+ 改 v2 的 `ClientCommandRegistrationCallback.EVENT`，指令树和 suggest 代码原样不动。
-   现在消息只走模组通道发送，不再调 `sendChatMessage`，升级时少一处签名适配。
-6. `PingClient.java` / `TeamChat.java` / `PingSync.java`：C2S 发包在 1.20.5+ 改 CustomPayload
-   （`ClientPlayNetworking.send(payload)` + streamCodec），校验与消息拼装逻辑不动；
-   `KeyBinding` 注册在 1.20.x 内不变，1.21.2+ 换 Trigger 体系时改 `PingClient.register()` 一处。
-7. 其余文件（事件总线、record 事件、枚举、状态机、毒圈阶段表与推进逻辑）与版本基本无关。
-   注册方块/物品时注意：1.19.3+ 的 `Registry.register` 用法与 1.18.2 不同。
+### 通用系统
+- 跳伞与 C-130 运输机航线（数据驱动渲染）；
+- 队伍系统、头顶队友编号、聊天框快捷消息面板（预设消息，只发队伍频道）、V 键标点（标记地点/敌人）；
+- 地图编辑器与绘制工具（选区、出生岛、物资点、物资箱、红蓝出生点等）；
+- 医疗物资（绷带、急救包、医疗箱、能量饮料、止痛药、自救器）与击倒救援；
+- 人机（Bot）填充与击杀计分；模式包（modepack）热加载。
 
 ## 安装
 
-把 `build/libs` 下最新的 `battleroyale-*.jar` 放进 `mods` 文件夹，
-需要 Fabric Loader 0.16.14+ 与 Fabric API 0.77.0+1.18.2（客户端和服务端都要装才有完整效果；
-服务端单机集成端自带）。
+| 依赖 | 版本 |
+| --- | --- |
+| Minecraft | 1.20.1 |
+| Fabric Loader | ≥ 0.15.11 |
+| Fabric API | ≥ 0.92.2+1.20.1 |
+| Java | 17+ |
+| TaCZ（可选） | 兼容的版本可在团队竞技与攻防模式中使用无限备弹，仍须正常换弹 |
+
+把 `build/libs` 下最新的 `mod_db9c124e-*.jar` 与 Fabric API 一起放进 `mods` 文件夹。
+**服务端和玩家客户端都要安装**本模组才有完整效果（飞机渲染、HUD、地图、标点均在客户端）。
+
+## 常用指令
+
+根指令为 `/paimengmods`，下分玩家支 `br`（无需权限）与管理支 `manager`（需 OP2）。
+
+**玩家指令 `/paimengmods br …`**
+
+| 指令 | 作用 |
+| --- | --- |
+| `join [mapId]` / `leave` | 报名进图 / 退出排队 |
+| `rooms` | 查看当前房间 |
+| `team create / invite / accept / deny / leave / list` | 大厅队管理 |
+| `team hh <消息>` / `join` / `approve` / `reject` / `kick` / `transfer` | 招募广播与队伍审批 |
+| `modepack list`（`reload` 需权限） | 模式包列表 / 重扫 |
+
+**管理员指令 `/paimengmods manager …`**
+
+| 指令 | 作用 |
+| --- | --- |
+| `gui` | 打开地图编辑器 |
+| `start [roomId]` / `stop [roomId]` / `stopall` | 强制开局 / 停房 / 停全部 |
+| `add_map <mapId> <名称>` / `select pos1 / pos2` | 导入地图、选区取点 |
+| `enter <归档名>` / `leave` | 进出地图归档编辑世界 |
+
+## 开发指南
+
+### 构建环境
+
+- Minecraft 1.20.1 + Fabric Loom 1.10.5，Yarn mappings `1.20.1+build.10`；
+- Java 17 编译运行，Gradle 8.x，Fabric API `0.92.6+1.20.1`；
+- 版本与依赖统一由根目录 [`gradle.properties`](gradle.properties) 管理，请勿随意升版。
+
+```bash
+# 编译（产物在 build/libs/）
+gradle build
+```
+
+首次构建会下载 Minecraft 与映射依赖，需要网络；之后走本地 Gradle 缓存。
+
+### 目录结构
+
+```
+src/main/java/com/paimeng/battleroyale/
+├── BattleRoyaleMod.java      # 服务端主入口（客户端入口见 client/BattleRoyaleModClient）
+├── game/                     # 对局核心：状态机(GameManager/GamePhase)、毒圈、空投、
+│   └── mode/                 #   死亡宝箱、救援、人机、播报……；mode/ 为对战模式实现
+│   │                         #   （TeamDeathmatch、FrozenMode、终端商店、TACZ 兼容等）
+├── map/                      # 地图体系：GameMap、MapManager、维度与区块复制、
+│                             #   MTR 运行时加载、地图编辑器会话
+├── match/                    # 多房间：MatchRoom / RoomManager / 排队
+├── team/                     # 大厅队与本局 MatchTeam
+├── item/                     # 医疗物资、御寒物资、地图绘制工具
+├── entity/ · zone/           # 实体（伞、特效等）、毒圈几何与收缩
+├── command/                  # /paimengmods（br 玩家支 / manager 管理支）指令树
+├── network/                  # 自定义事件总线与 C2S/S2C 报文
+├── client/                   # HUD、小地图、C-130 渲染、传送特效、编辑器 GUI、按键绑定
+├── config/ · util/           # 播报存储、模式存储、工具类
+└── mixin/                    # 对原版与 TaCZ 的注入点
+
+src/main/resources/
+├── fabric.mod.json           # 模组元数据（入口、依赖）
+├── battleroyale.mixins.json            # 常规 mixin 集
+├── battleroyale.tacz.mixins.json       # TaCZ mixin 集（required=false，软依赖）
+├── assets/battleroyale/      # 模型、贴图、lang（zh_cn / en_us）
+└── data/battleroyale/        # 伤害类型、战利品表
+```
+
+### 模式包（modepack）开发
+
+玩法体系留了两条第三方扩展路径，做出来的模式都会出现在地图编辑器的「玩法选择」里，
+地图 JSON 也可直接填它的 `modeId`：
+
+1. **数据模式包（免代码）**：一份 JSON，复用现有玩法处理器换参数、换名字；
+2. **Java 扩展处理器**：由另一个 Fabric mod 通过入口点注册自定义 `GameModeHandler`。
+
+#### 一、数据模式包
+
+在服务端存档的 `config/battleroyale/modepacks/<packId>/` 下放一个 `modepack.json`（≤ 32 KiB）：
+
+```json
+{
+  "apiVersion": 1,
+  "packId": "tdm_4v4_fast",
+  "displayName": "团队竞技 · 4v4 速推",
+  "handler": "builtin:tdm",
+  "modeId": "modepack:tdm_4v4_fast",
+  "defaultParams": { "killTarget": 16, "respawnDelaySeconds": 2 },
+  "allowedOverrides": ["killTarget"]
+}
+```
+
+字段规则：
+
+- `apiVersion` 目前只支持 `1`；`packId` 必须与目录名一致，字符集 `[a-z0-9_.-]{1,48}`；
+- `handler` 指定复用的玩法处理器：`builtin:classic` / `builtin:frozen` / `builtin:tdm`，
+  或搭档模组注册的 Java 处理器 ID（须带命名空间，如 `mymods:xxx`）；
+- `modeId` 是最终存进地图的标识：必须带命名空间且不能占用内置 ID；
+  复用内置处理器时写内置 ID 也行，加载器会自动改写为 `modepack:<packId>` 防止撞车；
+- `defaultParams` 为服务端默认参数，`allowedOverrides` 列出允许每张地图在 `modeParams`
+  里覆盖的键。内置处理器目前只有团队竞技认 `killTarget`（≤ 1000）和
+  `respawnDelaySeconds`（≤ 60），经典/极寒暂不消费参数。
+
+加载与热管理：
+
+- 服务端启动时扫描一次；`/paimengmods br modepack list` 查看列表，
+  `/paimengmods br modepack reload`（需 OP2）重扫；
+- 重扫后请重新打开地图编辑器生效，已开的房间保留原配置；
+- 校验失败的模式包（ID 重复、格式非法、处理器缺失）会被跳过并写 `[BR-MODEPACK]` 日志，
+  不影响其余包；全局模式总数上限 128。
+
+#### 二、Java 扩展处理器
+
+在自己的 Fabric mod 的 `fabric.mod.json` 里声明入口点：
+
+```json
+"entrypoints": { "battleroyale:mode_provider": [ "com.example.mymods.MyModeProvider" ] }
+```
+
+```java
+public final class MyModeProvider implements BattleModeProvider {
+    @Override public GameModeHandler handler() { return MyHandler.INSTANCE; }
+}
+```
+
+`GameModeHandler` 回调一览（全部在服务端主线程执行）：
+
+| 方法 | 时机 / 约定 |
+| --- | --- |
+| `modeId()` / `displayName()` | 注册身份。ID 须带命名空间（如 `mymods:deathmatch`），不得以 `builtin:` 开头、不得覆盖内置模式 |
+| `playable()` | 返回 `false` 时编辑器可见但不可匹配/开局 |
+| `onMatchStart(room)` | 房间开局流程开始时 |
+| `onServerTick(room)` | 每个游戏刻 |
+| `onPlayerEliminated(room, player, killer)` | 玩家/人机被淘汰，`killer` 可能为空 |
+| `onPlayerRespawn(room, player)` | 玩家实体重建后（不保证已重新参战） |
+| `checkVictory(room)` | 返回 `true` 正常进入结算；超时与无人参赛由房间统一兜底 |
+
+注意事项：
+
+- 处理器实例**跨房间共享，必须无状态**——每局的可变数据放在 `MatchRoom` / `GameMap` 里；
+- 入口点在启动时被 `BattleModeRegistry.loadProviders()` 自动注册，重复 ID 会抛异常并被跳过；
+- 注册后的处理器 ID 可被数据模式包的 `handler` 字段引用，实现「一份代码、多份参数变体」。
+
+### 约定与坑
+
+1. **注册方块实体**用 `FabricBlockEntityTypeBuilder.create(...).build()`，不要直接调 Yarn 暴露的私有工厂类型。
+2. **TaCZ 兼容一律走 mixin 且保持软依赖**：`battleroyale.tacz.mixins.json` 的 `required` 必须为 `false`，
+   注入前用 `TaczTdmAmmoCompat` 一类开关判断「是否在 TDM 房间」，避免影响非对局玩家和其他模式。
+3. **多房间隔离**：所有对局状态按 `MatchRoom` 存放，禁止往静态全局字段塞玩家会话；播报/HUD 报文只发给同房间成员。
+4. **新增文案**同时补 `zh_cn.json` 与 `en_us.json`，键前缀 `item.battleroyale.` / `block.battleroyale.` / `gui.battleroyale.`。
+5. 地图维度为 `battleroyale_game:<地图ID>`，局末会分批删除比赛区块文件；改动区块复制逻辑务必保留清场路径，防止存档膨胀。
+6. 移植期间行为以 `port-from/`（1.18.2 原版工程）为准：任何玩法差异先对照旧实现再动代码。
+
+## AIGC 声明
+
+本模组的开发过程使用了 AI 辅助生成（AutoMods 平台）：
+
+- **代码**：模组主体由 AI 与作者协作生成、移植和调试，AI 生成的代码已经过人工审阅与编译验证；
+- **美术**：部分贴图与模型（如武器自选终端、UI 图标、预览图等）由 AI 图像模型生成或辅助绘制；
+- **文本**：游戏内中文文案、播报语句由 AI 起草并经人工校对。
+
+成品 jar 及其源码可自由用于个人学习与私服；二次分发请注明来源并保留本声明。
+
+## 许可
+
+见 [LICENSE](LICENSE)。
