@@ -78,8 +78,10 @@ public final class WarmupManager {
         // [BR-MATCHTEAM] 倒计时只在 PREPARING 阶段跑（主类在 MatchTeam 分配后调
         // beginPreparation）；WAITING 阶段加入等待只负责检测开局门槛。
         if (countdownStarted) {
-            // 倒计时开始后才加入的玩家也要立即看到同一条预告航线。
+            // 只给新到的玩家补同步，不修改现有倒计时或航线。
             FlightManager.current().sendPendingRoute(player);
+            int remaining = (countdownTicks + GameRules.TICKS_PER_SECOND - 1) / GameRules.TICKS_PER_SECOND;
+            player.displayClientMessage(Component.translatable("message.battleroyale.warmup.countdown", remaining), true);
         } else {
             tryAutoStart(player.getServer());
             // [BR-WARMUP-CFG] 进等待区没触发开局：当场给本人报一条人数进度。
@@ -233,6 +235,7 @@ public final class WarmupManager {
         }
         countdownTicks--;
         if (countdownTicks <= 0) {
+            RoomManager.current().closePrepareVote(server);
             finish(server);
             return;
         }
@@ -330,6 +333,18 @@ public final class WarmupManager {
      * （传送回出生岛、取消无敌、WAITING → FLIGHT，事件自动触发 FlightManager.begin 拉人上飞机）。
      * 指令和服务端 tick 同在主线程，直接调用是安全的。不重置队伍、不动任何其他状态。
      */
+    public boolean canSkipPreparation() {
+        return countdownStarted && !waitingPlayers.isEmpty()
+                && GameManager.current().getPhase() == GamePhase.PREPARING;
+    }
+
+    public boolean skipPreparationByVote(MinecraftServer server) {
+        if (server == null || !canSkipPreparation()) return false;
+        finish(server);
+        var phase = GameManager.current().getPhase();
+        return phase == GamePhase.FLIGHT || phase == GamePhase.RUNNING;
+    }
+
     public boolean skipCountdown(MinecraftServer server) {
         if (!countdownStarted || server == null) {
             return false;

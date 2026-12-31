@@ -15,7 +15,7 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.ChatFormatting;
 
 /**
- * 本局状态 HUD：屏幕<b>左上角</b>两行 "剩余：N 人" 和 "击杀：M 人"，
+ * 本局状态 HUD：屏幕<b>左上角</b>显示个人击杀，经典及极寒额外显示剩余人数和队伍数，
  * 画在 {@link TeamHudRenderer} 队友列表的<b>上方</b>。
  *
  * <p>数据来源：{@link ClientStatsState}（服务端 StatsManager 广播）。
@@ -60,7 +60,7 @@ public final class StatsHudRenderer {
         int y = MARGIN_Y;
         if (BattleModeRegistry.TDM.equals(stats.modeId())) {
             renderTdmScore(graphics, client, stats.redKills(), stats.blueKills());
-        } else {
+        } else if (showsSurvivorCounts(stats.modeId())) {
             GuiDraw.drawTextWithShadow(matrices, text,
                     BrText.mutable("剩余：").withStyle(ChatFormatting.GRAY)
                             .append(BrText.of(Integer.toString(stats.remainingPlayers()))),
@@ -109,8 +109,15 @@ public final class StatsHudRenderer {
     public static int occupiedHeight(Font text) {
         var stats = ClientStatsState.current();
         if (!inGameDimension() || stats.remainingPlayers() < 0) return 0;
-        int lines = BattleModeRegistry.TDM.equals(stats.modeId()) ? 1 : 2 + (stats.remainingTeams() >= 0 ? 1 : 0);
+        int lines = 1; // 个人击杀始终占一行；TDM 的阵营比分在屏幕中间。
+        if (showsSurvivorCounts(stats.modeId())) {
+            lines += stats.remainingTeams() >= 0 ? 2 : 1;
+        }
         return lines * (text.lineHeight + LINE_GAP);
+    }
+
+    private static boolean showsSurvivorCounts(String modeId) {
+        return !BattleModeRegistry.TDM.equals(modeId) && !BattleModeRegistry.ASSAULT.equals(modeId);
     }
 
     /**

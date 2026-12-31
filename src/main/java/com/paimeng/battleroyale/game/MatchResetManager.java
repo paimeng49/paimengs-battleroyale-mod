@@ -93,10 +93,10 @@ public final class MatchResetManager {
         resetStarted = true;
         var room = RoomManager.current();
         room.state=com.paimeng.battleroyale.match.MatchRoom.State.RESETTING;
-        createBossBar(server);
         BattleRoyaleMod.LOGGER.info("[BR-RESET] 开始卸载游戏维度并准备异步删除区块文件（.mca/.mcc）");
 
         try {
+            createBossBar(server);
             List<ServerPlayer> snapshot = new ArrayList<>(RoomManager.players(server));
             for (ServerPlayer player : snapshot) {
                 if (GameWorldManager.isGameWorld(player.level().dimension())) {
@@ -119,6 +119,7 @@ public final class MatchResetManager {
             finishResetWithError(server);
             return;
         }
+        recoverRoomPlayers(server);
 
         Path root=GameWorldManager.dimensionRoot(server,room.dimension);
         GameWorldManager.runWorldIo(() -> {
@@ -173,7 +174,26 @@ public final class MatchResetManager {
         BattleRoyaleMod.LOGGER.info("[BR-RESET] 地图文件清理完成：删除 {}/{} 个区块文件（.mca/.mcc）", deleted, total);
     }
 
+    /** 清场异常时只补送本房间的滞留玩家；已落地的由玩家背包台账补查。 */
+    private void recoverRoomPlayers(MinecraftServer server) {
+        var room = RoomManager.current();
+        boolean assault = com.paimeng.battleroyale.game.mode.AssaultMode.selected();
+        InventoryIsolation isolation = InventoryIsolation.get(server);
+        for (ServerPlayer player : List.copyOf(server.getPlayerList().getPlayers())) {
+            boolean inRoom = player.level().dimension() == room.dimension;
+            if (!inRoom && !RoomManager.owns(player)) continue;
+            try {
+                if (inRoom) GameWorldManager.leave(player);
+                if (assault) GameWorldManager.recoverReturn(player);
+                else isolation.onLeaveMatch(player);
+            } catch (RuntimeException | LinkageError e) {
+                isolation.warn(player, "房间清场补恢复失败", e);
+            }
+        }
+    }
+
     private void finishResetWithError(MinecraftServer server) {
+        recoverRoomPlayers(server);
         if (bossBar != null) {
             bossBar.setName(Component.literal("地图重置失败，请查看服务器日志。"));
         }

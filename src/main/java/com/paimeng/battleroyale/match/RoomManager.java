@@ -2,6 +2,8 @@ package com.paimeng.battleroyale.match;
 
 import com.paimeng.battleroyale.BattleRoyaleMod;
 import com.paimeng.battleroyale.game.*;
+import com.paimeng.battleroyale.game.mode.AssaultMode;
+import com.paimeng.battleroyale.game.mode.TeamDeathmatch;
 import com.paimeng.battleroyale.map.*;
 import com.paimeng.battleroyale.network.*;
 import com.paimeng.battleroyale.team.*;
@@ -63,7 +65,7 @@ public final class RoomManager {
         return r!=lobby && r.mapId.equals(id) ? r.map : MapManager.INSTANCE.getMap(id);
     }
     public static int count(String id) { return (int)rooms.values().stream().filter(r->r.mapId.equals(id)).count(); }
-    public static int waiting(String id) { return rooms.values().stream().filter(r->r.mapId.equals(id)&&r.accepts(1)).mapToInt(r->r.game().getPlayerCount()).max().orElse(0); }
+    public static int waiting(String id) { return rooms.values().stream().filter(r->r.mapId.equals(id)&&r.canJoin()).mapToInt(r->r.game().getPlayerCount()).max().orElse(0); }
     private static void refresh(GameMap map) {
         map.runningRooms=count(map.mapId);
         GameMap saved=MapManager.INSTANCE.getMap(map.mapId);
@@ -74,34 +76,121 @@ public final class RoomManager {
         for(var r:all()) { with(r,()->{MatchResetManager.current().shutdown(); LootPointScanner.INSTANCE.cancel(r.dimension);return null;}); retire(r); }
         scope.remove(); lobby=new MatchRoom(null,0);
     }
-    public static String join(ServerPlayer leader, GameMap map) {
-        var mode = com.paimeng.battleroyale.game.mode.BattleModeRegistry.find(map.effectiveModeId());
-        if (mode == null) return "地图玩法未注册：" + map.effectiveModeId() + "。请安装对应的模式包或在地图编辑器里重新选择玩法。";
-        if (!mode.playable()) return "这张地图的玩法暂不可开局：" + map.effectiveModeId();
-        if (mode instanceof com.paimeng.battleroyale.game.mode.AssaultMode && (map.assaultObjective == null || !map.assaultObjective.valid())) {
-            return "这张攻防地图尚未设置据点/保护区，请用据点工具圈选后保存地图。";
-        }
+    public static final String MATCH_CLOSED = "对局已经开始或正在结算，不能加入。";
+    private static final String ROOM_FULL = "房间人数已满或剩余名额不足，无法安排全部报名玩家。";
+    private static final String TEAM_FULL = "房间的红蓝阵营剩余名额无法容纳整队。";
+
+    private record PartyCheck(Set<UUID> ids, String error) {
+        PartyCheck(String error) { this(Set.of(), error); }
+    }
+
+    public static boolean canSeePublicList(ServerPlayer player) {
+        Team team = TeamManager.INSTANCE.teamOf(player.getUUID());
+        return team == null || team.isLeader(player.getUUID());
+    }
+
+    public static boolean publicMap(GameMap map) {
+        return map != null && map.mapId != null && map.mapId.matches("[A-Za-z0-9_-]+");
+    }
+
+    private static PartyCheck checkParty(ServerPlayer leader, GameMap map) {
         MinecraftServer s=leader.server;
+        if (!s.isSameThread()) throw new IllegalStateException("加入房间必须在服务端主线程执行");
+        var mode = com.paimeng.battleroyale.game.mode.BattleModeRegistry.find(map.effectiveModeId());
+        if (mode == null) return new PartyCheck("地图玩法未注册：" + map.effectiveModeId() + "。请安装对应的模式包或在地图编辑器里重新选择玩法。");
+        if (!mode.playable()) return new PartyCheck("这张地图的玩法暂不可开局：" + map.effectiveModeId());
+        if (mode instanceof AssaultMode && (map.assaultObjective == null || !map.assaultObjective.valid())) {
+            return new PartyCheck("这张攻防地图尚未设置据点/保护区，请用据点工具圈选后保存地图。");
+        }
         Team party=TeamManager.INSTANCE.teamOf(leader.getUUID());
+        if (!canSeePublicList(leader)) return new PartyCheck("只有队长才能带队加入房间。");
         Set<UUID> ids=new LinkedHashSet<>(); ids.add(leader.getUUID());
         if(party!=null) for(var entry:party.membersInJoinOrder()) {
-            if(s.getPlayerList().getPlayer(entry.playerId())==null) return "队员离线，请等全员上线后再加入。";
+            if(s.getPlayerList().getPlayer(entry.playerId())==null) return new PartyCheck("队员离线，请等全员上线后再加入。");
             ids.add(entry.playerId());
         }
-        if(ids.size()>(map.usesRedBlueTeams() ? map.getTdmTeamSize() : map.maxTeamSize)) return "队伍超过本地图每队人数上限。";
+        if(ids.size()>(map.usesRedBlueTeams() ? map.getTdmTeamSize() : map.maxTeamSize)) return new PartyCheck("队伍超过本地图每队人数上限。");
         for(UUID id:ids) {
             var p=s.getPlayerList().getPlayer(id);
-            if(GameWorldManager.isGameWorld(p.level().dimension()) || !p.isAlive()) return "请全队先返回大厅再匹配。";
-            for(var r:rooms.values()) if(r.reservation.contains(id)||r.members.contains(id)) return "你或队员已有房间，请先退出。";
+            for (var r : rooms.values()) {
+                if (r.reservation.contains(id)) return new PartyCheck("你或队员的房间正在生成或加载，请勿重复加入。");
+                if (r.members.contains(id)) return new PartyCheck(r.canJoin() ? "你或队员已在房间内，无需重复加入。" : MATCH_CLOSED);
+            }
+            if(GameWorldManager.isGameWorld(p.level().dimension()) || !p.isAlive()) return new PartyCheck("请全队先返回大厅再匹配。");
         }
-        for(var r:rooms.values()) if(r.mapId.equals(map.mapId) && r.mode() == mode && r.map.effectiveModeId().equals(map.effectiveModeId()) && r.accepts(ids.size())) {
-            if (r.map.usesRedBlueTeams() && !with(r, () -> MatchTeamManager.current().canFitTdmParty(s, r.map, ids.size()))) continue;
-            return with(r,()->admit(s,r,ids));
+        return new PartyCheck(ids, null);
+    }
+
+    private static String checkRoom(MinecraftServer server, MatchRoom room, Set<UUID> ids) {
+        if (!room.canJoin()) return MATCH_CLOSED;
+        if (!room.hasSpace(ids.size())) return ROOM_FULL;
+        if (with(room, () -> ids.stream().anyMatch(MatchTeamManager.current()::wasEliminatedThisMatch))) {
+            return "你或队员已退出本局，不能重新加入同一房间。";
         }
-        if(count(map.mapId)>=map.maxRooms) return "没有可加入的房间，已达到并发上限。请用 /paimengmods br rooms 查看。";
+        if (room.mode() instanceof TeamDeathmatch && !with(room, () -> MatchTeamManager.current().canFitTdmParty(server, room.map, ids.size()))) {
+            return TEAM_FULL;
+        }
+        return null;
+    }
+
+    public static String roomAvailability(ServerPlayer player, MatchRoom room) {
+        var party = checkParty(player, room.map);
+        return party.error() != null ? party.error() : checkRoom(player.server, room, party.ids());
+    }
+
+    public static String joinRoom(ServerPlayer player, MatchRoom room) {
+        var party = checkParty(player, room.map);
+        if (party.error() != null) return party.error();
+        String error = checkRoom(player.server, room, party.ids());
+        return error != null ? error : with(room, () -> admit(player.server, room, party.ids()));
+    }
+
+    private record Matchmaking(MatchRoom room, String error) {}
+
+    private static Matchmaking matchmake(MinecraftServer server, GameMap map, Set<UUID> ids) {
+        var mode = com.paimeng.battleroyale.game.mode.BattleModeRegistry.find(map.effectiveModeId());
+        String unavailable = null;
+        for (var r : rooms.values()) {
+            if (!r.mapId.equals(map.mapId) || r.mode() != mode || !r.map.effectiveModeId().equals(map.effectiveModeId())) continue;
+            String error = checkRoom(server, r, ids);
+            if (error == null) return new Matchmaking(r, null);
+            if (MATCH_CLOSED.equals(error)) {
+                if (unavailable == null && (r.state == READY || r.state == RESETTING)) unavailable = error;
+            } else if (!ROOM_FULL.equals(error) || !TEAM_FULL.equals(unavailable)) {
+                unavailable = error;
+            }
+        }
+        if (count(map.mapId) >= map.maxRooms) return new Matchmaking(null, unavailable != null ? unavailable
+                : "没有可加入的房间，已达到并发上限。请用 /paimengmods br rooms 查看。");
+        return new Matchmaking(null, null);
+    }
+
+    public static String mapAvailability(ServerPlayer player, GameMap map) {
+        var party = checkParty(player, map);
+        if (party.error() != null) return party.error();
+        var match = matchmake(player.server, map, party.ids());
+        if (match.room() != null || match.error() != null) return match.error();
+        for (int i = 1; i <= 8; i++) {
+            var key = GameWorldManager.roomDimension(map.mapId, i);
+            if (!rooms.containsKey(key) && player.server.getLevel(key) == null) {
+                return party.ids().size() <= map.getMaxPlayers() ? null : ROOM_FULL;
+            }
+        }
+        return "没有空闲的房间编号。";
+    }
+
+    public static String join(ServerPlayer leader, GameMap map) {
+        MinecraftServer s = leader.server;
+        var party = checkParty(leader, map);
+        if (party.error() != null) return party.error();
+        var ids = party.ids();
+        var match = matchmake(s, map, ids);
+        if (match.error() != null) return match.error();
+        if (match.room() != null) return with(match.room(), () -> admit(s, match.room(), ids));
         for(int i=1;i<=8;i++) {
             MatchRoom r=new MatchRoom(map.copy(),i);
             if(rooms.containsKey(r.dimension)||s.getLevel(r.dimension)!=null) continue;
+            if (!r.hasSpace(ids.size())) return ROOM_FULL;
             r.reservation.addAll(ids);
             rooms.put(r.dimension,r); refresh(map);
             try { GameWorldManager.prepareRoom(s,r,ids); }
@@ -120,30 +209,71 @@ public final class RoomManager {
             if(p==null||!p.isAlive()||GameWorldManager.isGameWorld(p.level().dimension())) return "队员状态变化，取消整队入场。";
             batch.add(p);
         }
-        if(batch.isEmpty()||!r.accepts(batch.size())) return "房间无法容纳整队。";
+        if (batch.isEmpty()) return "已取消整队入场。";
+        if (!r.canJoin()) return MATCH_CLOSED;
+        if (!r.hasSpace(batch.size())) return ROOM_FULL;
+        for (var p : batch) {
+            if (r.members.contains(p.getUUID()) || r.game().isJoined(p.getGameProfile().getName())) {
+                return "你或队员已在房间内，无需重复加入。";
+            }
+        }
         Team party=TeamManager.INSTANCE.teamOf(batch.get(0).getUUID());
         if((party==null && ids.size()>1) || (party!=null && (!party.isLeader(batch.get(0).getUUID()) || !ids.equals(party.membersInJoinOrder().stream().map(Team.Entry::playerId).collect(java.util.stream.Collectors.toSet()))))) return "队伍已变化，请重新匹配。";
+        boolean preparing = r.phase() == GamePhase.PREPARING;
+        boolean assault = AssaultMode.selected();
+        var teams = MatchTeamManager.current();
+        Runnable tdmPlan = null;
+        if (preparing && TeamDeathmatch.selected()) {
+            tdmPlan = teams.planPreparingTdm(s, r.map, batch, party);
+            if (tdmPlan == null) return TEAM_FULL;
+        }
         try {
             for(var p:batch) {
-                if(MapQueue.current().join(p.getUUID(),r.mapId)!=null || !r.game().join(p.getGameProfile().getName())) throw new IllegalStateException("无法登记名单");
+                if (!r.game().join(p.getGameProfile().getName())) throw new IllegalStateException("无法登记名单");
                 r.members.add(p.getUUID());
+                if ((!preparing || assault) && MapQueue.current().join(p.getUUID(), r.mapId) != null) {
+                    throw new IllegalStateException("无法登记等待队列");
+                }
             }
             for(var p:batch) GameWorldManager.landInRoom(p,r);
-        } catch(Exception ex) {
+        } catch(Exception | LinkageError ex) {
             BattleRoyaleMod.LOGGER.error("整队入场失败 {}",r.roomId,ex);
             for(var p:batch) {
-                forget(p); MapQueue.current().leave(p.getUUID()); r.game().leave(p.getGameProfile().getName());
-                if(p.level().dimension()==r.dimension) GameWorldManager.leave(p);
-                else InventoryIsolation.INSTANCE.onLeaveMatch(p);
+                if (!r.members.contains(p.getUUID())) continue;
+                try {
+                    forget(p); MapQueue.current().leave(p.getUUID()); r.game().leave(p.getGameProfile().getName());
+                } catch (RuntimeException | LinkageError e) {
+                    InventoryIsolation.get(s).warn(p, "入场失败后撤销报名异常", e);
+                } finally {
+                    if (p.level().dimension() == r.dimension) GameWorldManager.leave(p);
+                    else if (assault) GameWorldManager.recoverReturn(p);
+                    else InventoryIsolation.get(s).onLeaveMatch(p);
+                }
             }
             return "整队入场失败，已撤销报名。";
         }
-        if(party!=null) TeamSync.syncTeam(party,s);
-        for(var p:batch) WarmupManager.current().join(p);
-        if (r.phase() == GamePhase.WAITING && com.paimeng.battleroyale.game.mode.AssaultMode.selected()) {
-            for (var p : players(s)) com.paimeng.battleroyale.game.mode.AssaultMode.prompt(p);
+        if (preparing && !assault) {
+            int previousBots = r.game().pendingBotsToSpawn();
+            if (tdmPlan != null) tdmPlan.run();
+            else teams.addPreparingSquad(s, r.map, batch, party);
+            StatsManager.current().addPreparingPlayers(s, batch, previousBots);
+        } else if (party != null) {
+            TeamSync.syncTeam(party, s);
         }
-        tell(s,ids,"已加入房间 "+r.roomId); return null;
+        for (var p : batch) {
+            if (preparing) MatchPhaseSync.sendTo(p, GamePhase.PREPARING);
+            WarmupManager.current().join(p);
+            if (preparing) r.sendPrepareVote(p);
+        }
+        if (assault && r.phase().allowsRosterChange()) {
+            for (var p : players(s)) AssaultMode.prompt(p);
+        }
+        tell(s,ids,"已加入房间 "+r.roomId);
+        String names = String.join("、", batch.stream().map(p -> p.getGameProfile().getName()).toList());
+        var existing = new LinkedHashSet<>(r.members);
+        existing.removeAll(ids);
+        tell(s, existing, names + " 已加入房间 " + r.roomId + "（" + r.game().getPlayerCount() + "/" + r.map.getMaxPlayers() + " 人）。");
+        return null;
     }
     public static void forget(ServerPlayer p) {
         if (com.paimeng.battleroyale.game.mode.AssaultMode.selected()) {
@@ -195,6 +325,7 @@ public final class RoomManager {
             FrozenMode.tick(s); r.game().tick(s);
             if(r.state!=READY) continue;
             ZoneManager.current().tick(s); DownedManager.current().tick(s); WarmupManager.current().tick(s);
+            r.evaluatePrepareVote(s, false);
             FlightManager.current().tick(s); BotManager.current().tick(s); MatchTeamManager.current().tick(s);
             VictoryFireworks.current().tick(s); TeammatePosSync.tick(s); MatchResetManager.current().tick(s);
             LootSpawner.current().tick(s); AirdropManager.current().tick(s); RedZoneManager.current().tick(s);

@@ -173,6 +173,7 @@ public final class BattleRoyaleModClient implements ClientModInitializer {
         // C2：小地图 Tile 缓存（S2C 接收 + 按需请求），本轮只存数据不参与渲染。
         ClientMapCache.registerClient();
         TdmTerminalScreen.register();
+        MatchBeaconScreen.register();
         var ammoChannel = com.paimeng.battleroyale.game.mode.TaczTdmAmmoCompat.CHANNEL;
         ClientPlayNetworking.registerGlobalReceiver(ammoChannel, (client, handler, buf, sender) -> {
             var dimension = buf.readBoolean() ? buf.readResourceLocation() : null;

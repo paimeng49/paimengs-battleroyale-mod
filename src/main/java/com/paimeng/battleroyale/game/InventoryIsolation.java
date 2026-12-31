@@ -2,12 +2,13 @@ package com.paimeng.battleroyale.game;
 
 import com.paimeng.battleroyale.BattleRoyaleMod;
 import com.paimeng.battleroyale.map.GameWorldManager;
-import com.paimeng.battleroyale.team.MatchTeamManager;
 import com.paimeng.battleroyale.util.BrText;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.NbtIo;
+import net.minecraft.network.protocol.game.ClientboundContainerSetSlotPacket;
+import net.minecraft.network.protocol.game.ClientboundSetCarriedItemPacket;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
@@ -25,7 +26,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.HashMap;
 
 /**
  * [BR-INVISO] 背包隔离仓：玩家进游戏维度（br join 落岛 / 开局传送）时把原背包
@@ -40,7 +41,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * <ol>
  *   <li>保存只认第一次：进局时仓里已有记录（等待落岛 + 开局二次传送同一人）
  *       绝不覆盖旧档，只做"清空当前"；</li>
- *   <li>返还用 {@code remove(uuid)}：取出即销账，同一条存档不可能发第二次；</li>
+ *   <li>仅在服务端背包写入成功后销账；失败保留原快照，发包失败只重试同步；</li>
  *   <li>返还前先清空玩家当前背包，局内物品只清不落（随维度卸载一起消失）。</li>
  * </ol>
  *
@@ -55,12 +56,17 @@ import java.util.concurrent.ConcurrentHashMap;
  *       {@link #load} 原样恢复——就算人没来得及回大厅服务器就关了，物品也不丢。</li>
  * </ul>
  *
- * <p>线程模型：全部入口都在服务端主线程（传送 / 登录事件 / tick / stopServer HEAD），
- * 台账本身用 ConcurrentHashMap 只是防御性选择。
+ * <p>线程模型：台账由当前服务器实例持有，全部入口在服务端主线程。
  */
 public final class InventoryIsolation {
 
-    public static final InventoryIsolation INSTANCE = new InventoryIsolation();
+    public interface Owner {
+        InventoryIsolation battleroyale$getInventoryIsolation();
+    }
+
+    public static InventoryIsolation get(MinecraftServer server) {
+        return ((Owner) server).battleroyale$getInventoryIsolation();
+    }
 
     private static final int MAIN_SIZE = 36;
     private static final int ARMOR_SIZE = 4;
@@ -69,10 +75,11 @@ public final class InventoryIsolation {
     private static final String SAVE_FILE = "inventory_isolation.dat";
 
     /** UUID → 进局前的原背包快照。 */
-    private final Map<UUID, SavedInventory> saved = new ConcurrentHashMap<>();
-
-    private InventoryIsolation() {
-    }
+    private final Map<UUID, SavedInventory> saved = new HashMap<>();
+    /** 已返还，只需发包；这里不保存任何物品。 */
+    private final Map<UUID, Integer> pendingSync = new HashMap<>();
+    private final Map<UUID, Integer> restoreRetry = new HashMap<>();
+    private final Map<String, Integer> nextWarning = new HashMap<>();
 
     // ==================================================================
     // 进局：保存 + 清空（传送前调用）
@@ -84,12 +91,16 @@ public final class InventoryIsolation {
      * 同一个人被二次传送（等待落岛 → 开局再传）不会覆盖第一份快照。
      */
     public void onEnterMatch(ServerPlayer player) {
-        if (player == null) {
-            return;
+        UUID id = player.getUUID();
+        if (!GameWorldManager.isGameWorld(player.level().dimension()) && saved.containsKey(id)) {
+            recover(player, "再次入房前");
+            if (saved.containsKey(id)) throw new IllegalStateException("原背包尚未恢复，暂不能进入房间");
         }
+        pendingSync.remove(id);
         try {
             Inventory inv = player.getInventory();
-            boolean fresh = !saved.containsKey(player.getUUID());
+            boolean fresh = !saved.containsKey(id);
+            if (fresh && player.containerMenu != player.inventoryMenu) player.closeContainer();
             if (fresh) {
                 // 光标上可能挂着正拖着的东西（原版容器界面没关）：先收进主背包再拍快照，
                 // 否则这件会在下面的清空里无声消失。
@@ -97,16 +108,20 @@ public final class InventoryIsolation {
                 if (!carried.isEmpty()) {
                     player.inventoryMenu.setCarried(ItemStack.EMPTY);
                     inv.add(carried);
+                    // 背包已满时，剩余物品留在进房前的地面，不随局内清空消失。
+                    if (!carried.isEmpty()) player.drop(carried, false);
                 }
-                saved.put(player.getUUID(), SavedInventory.capture(inv));
+                SavedInventory snapshot = SavedInventory.capture(inv);
+                snapshot.selected = inv.selected;
+                saved.put(id, snapshot);
+                flush(player.getServer());
                 BattleRoyaleMod.LOGGER.debug("[BR-INVISO] 玩家 {} 已完成进局背包隔离",
                         player.getGameProfile().getName());
             }
             wipeCurrent(player);
-            flush(player.getServer());
-        } catch (Throwable t) {
-            BattleRoyaleMod.LOGGER.error("[BR-INVISO] 玩家 {} 进局背包隔离失败（继续传送，未清空）",
-                    player == null ? "?" : player.getGameProfile().getName(), t);
+        } catch (RuntimeException e) {
+            warn(player, "进局隔离失败", e);
+            throw e;
         }
     }
 
@@ -114,93 +129,149 @@ public final class InventoryIsolation {
     // 退局：清局内 + 返还（传送出游戏维度后调用）
     // ==================================================================
 
-    /**
-     * 玩家离开游戏维度回大厅（结算 / br leave / 判逃 / 关服送出）后调用：
-     * 清空当前（局内）背包 → 按原槽位返还隔离仓快照 → 销账。
-     * 仓里没有他的记录时是 no-op（管理员进出游戏维度不走隔离）。
-     */
     public void onLeaveMatch(ServerPlayer player) {
-        if (player == null) {
-            return;
-        }
-        UUID id = player.getUUID();
-        SavedInventory snapshot = null;
-        try {
-            snapshot = saved.remove(id);
-            if (snapshot == null) {
-                return;
-            }
-            wipeCurrent(player); // 局内捡的全部清掉（丢弃处理，不落生成物）
-            restore(player.getInventory(), snapshot);
-            player.inventoryMenu.broadcastChanges();
-            player.displayClientMessage(BrText.of("背包隔离：局内物品已留下，原背包已按原槽位返还。"), false);
-            BattleRoyaleMod.LOGGER.debug("[BR-INVISO] 玩家 {} 已完成退局背包恢复",
-                    player.getGameProfile().getName());
-            flush(player.getServer());
-        } catch (Throwable t) {
-            // 返还失败：把快照塞回仓里，等下一次登录 / 兜底扫描重试，绝不吞档。
-            if (snapshot != null) {
-                saved.putIfAbsent(id, snapshot);
-            }
-            BattleRoyaleMod.LOGGER.error("[BR-INVISO] 玩家 {} 退局返还背包失败（记录已保留，登录后重试）",
-                    player.getGameProfile().getName(), t);
-        }
+        recover(player, "离局");
     }
 
-    // ==================================================================
-    // 登录兜底 / 结算兜底
-    // ==================================================================
+    public void onLogin(ServerPlayer player) {
+        recover(player, "登录");
+    }
 
-    /**
-     * JOIN 事件调用（需求 4 的兜底）：仓里还有他进局前的背包、且这次登录落点
-     * <b>不在</b>游戏维度、对局也已不在进行中（或他已不在局）→ 当场返还。
-     * 局内掉线又重连、被原版放回游戏维度继续打的：这里绝不能发第二份。
-     */
-    public void onLogin(ServerPlayer player, MinecraftServer server) {
-        if (player == null || server == null) {
-            return;
-        }
-        try {
+    public void onDisconnect(ServerPlayer player) {
+        // 只取消旧连接的补发。未返还的物品继续保留，等玩家回到大厅。
+        pendingSync.remove(player.getUUID());
+        restoreRetry.remove(player.getUUID());
+    }
+
+    /** 不读取当前房间上下文：大厅里的玩家可能已经被移出参赛名单。 */
+    public void tick(MinecraftServer server) {
+        if (saved.isEmpty() && pendingSync.isEmpty()) return;
+        int now = server.getTickCount();
+        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
             UUID id = player.getUUID();
-            if (!saved.containsKey(id)) {
-                return; // 绝大多数普通登录：秒退
+            try {
+                if (!canReturn(player)) continue;
+                if (saved.containsKey(id)) recover(player, "落地兜底");
+                Integer syncAt = pendingSync.get(id);
+                if (syncAt != null && now - syncAt >= 0) {
+                    if (sync(player, true)) {
+                        pendingSync.remove(id);
+                        logInventory(player, "落地补发", "服务端复读");
+                    } else pendingSync.put(id, now + 20);
+                }
+            } catch (RuntimeException | LinkageError e) {
+                warn(player, "落地检查失败", e);
             }
-            if (GameWorldManager.isGameWorld(player.level().dimension())) {
-                BattleRoyaleMod.LOGGER.debug("[BR-INVISO] 玩家 {} 重连仍在游戏维度，暂不返还原背包",
-                        player.getGameProfile().getName());
-                return; // 还在局内：等结算 / leave 返还
-            }
-            GamePhase phase = GameManager.current().getPhase();
-            boolean participant = MatchTeamManager.current().isAssigned(id)
-                    || GameManager.current().isJoined(player.getGameProfile().getName());
-            if (phase.isActiveMatch() && participant) {
-                // 对局还没结束而他此刻在大厅（比如被判逃后 leave 传送失败）：
-                // 不抢先发，等统一结算 / 下次 leave 路径，避免与在局状态打架。
-                return;
-            }
-            onLeaveMatch(player);
-        } catch (Throwable t) {
-            BattleRoyaleMod.LOGGER.error("[BR-INVISO] 玩家 {} 登录返还原背包失败（记录已保留）",
-                    player == null ? "?" : player.getGameProfile().getName(), t);
         }
     }
 
-    /**
-     * 结算安全重置（{@code MatchResetManager.execute}）扫尾：人在线、已不在游戏维度、
-     * 但隔离仓里还压着原背包的（leave 传送中途失败等边角漏网者），统一结清。
-     */
-    public void sweepOnlineOutsideGameWorld(MinecraftServer server) {
-        if (server == null) {
+    private static boolean canReturn(ServerPlayer player) {
+        return player.getServer() != null && player.isAlive() && !player.isRemoved()
+                && !GameWorldManager.isGameWorld(player.level().dimension())
+                && player.connection != null && player.connection.isAcceptingMessages();
+    }
+
+    private void recover(ServerPlayer player, String source) {
+        UUID id = player.getUUID();
+        SavedInventory snapshot = saved.get(id);
+        if (snapshot == null || !canReturn(player)) return;
+        int now = player.getServer().getTickCount();
+        Integer retryAt = restoreRetry.get(id);
+        if (retryAt != null && now - retryAt < 0) return;
+        Inventory inv = player.getInventory();
+        try {
+            // 先把所有槽位复制完再动实时背包。失败重试使用原快照，而非已交给玩家的物品对象。
+            SavedInventory replacement = snapshot.copy();
+            if (retryAt == null) logInventory(player, source, "返还前");
+            if (player.containerMenu != player.inventoryMenu) {
+                player.containerMenu.setCarried(ItemStack.EMPTY);
+                try {
+                    player.closeContainer();
+                } catch (RuntimeException | LinkageError e) {
+                    warn(player, "关闭局内容器异常，继续返还背包", e);
+                }
+            }
+            SavedInventory previous = SavedInventory.capture(inv);
+            ItemStack previousCarried = player.inventoryMenu.getCarried().copy();
+            int previousSelected = inv.selected;
+            try {
+                clearSlots(player);
+                restore(inv, replacement);
+                inv.selected = replacement.selected == null ? 0 : replacement.selected;
+                inv.setChanged();
+            } catch (RuntimeException | LinkageError e) {
+                try {
+                    restore(inv, previous);
+                    inv.selected = previousSelected;
+                    player.inventoryMenu.setCarried(previousCarried);
+                    inv.setChanged();
+                } catch (RuntimeException | LinkageError rollback) {
+                    if (rollback != e) e.addSuppressed(rollback);
+                }
+                throw e;
+            }
+        } catch (RuntimeException | LinkageError e) {
+            restoreRetry.put(id, now + 20);
+            warn(player, "服务端返还失败，保留原快照", e);
             return;
         }
-        for (ServerPlayer player : new ArrayList<>(server.getPlayerList().getPlayers())) {
-            if (GameWorldManager.isGameWorld(player.level().dimension())) {
-                continue;
-            }
-            if (saved.containsKey(player.getUUID())) {
-                onLeaveMatch(player);
-            }
+
+        // 提交以后同步或提示失败都不再挂回物品快照。下一 tick 用实时背包再发一遍，
+        // 避免切世界或登录初始化期间的菜单刷新盖掉第一次发包。
+        saved.remove(id);
+        restoreRetry.remove(id);
+        pendingSync.put(id, now + 1);
+        flush(player.getServer());
+        logInventory(player, source, "返还后");
+        sync(player, false);
+        try {
+            player.displayClientMessage(BrText.of("背包隔离：局内物品已留下，原背包已按原槽位返还。"), false);
+        } catch (RuntimeException | LinkageError e) {
+            warn(player, "返还提示发送失败", e);
         }
+    }
+
+    private boolean sync(ServerPlayer player, boolean afterLanding) {
+        try {
+            Inventory inv = player.getInventory();
+            player.inventoryMenu.broadcastFullState();
+            player.connection.send(new ClientboundSetCarriedItemPacket(inv.selected));
+            if (afterLanding) {
+                // 不靠客户端菜单状态应用槽位。只发此刻的实时物品，绝不再从快照写入。
+                for (int slot = 0; slot < inv.getContainerSize(); slot++) {
+                    player.connection.send(new ClientboundContainerSetSlotPacket(
+                            ClientboundContainerSetSlotPacket.PLAYER_INVENTORY, 0, slot, inv.getItem(slot)));
+                }
+            }
+            if (player.containerMenu != player.inventoryMenu) player.containerMenu.broadcastFullState();
+            BattleRoyaleMod.LOGGER.info("[BR-INVISO] 玩家 {} 已调用背包全量和手持槽同步，额外直发槽位：{}",
+                    player.getGameProfile().getName(), afterLanding ? inv.getContainerSize() : 0);
+            return true;
+        } catch (RuntimeException | LinkageError e) {
+            warn(player, "客户端同步失败，只重试发包", e);
+            return false;
+        }
+    }
+
+    private static void logInventory(ServerPlayer player, String source, String stage) {
+        Inventory inv = player.getInventory();
+        List<String> slots = new ArrayList<>();
+        for (int i = 0; i < inv.getContainerSize(); i++) {
+            ItemStack stack = inv.getItem(i);
+            if (!stack.isEmpty()) slots.add(i + "=" + BuiltInRegistries.ITEM.getKey(stack.getItem()) + "×" + stack.getCount());
+        }
+        BattleRoyaleMod.LOGGER.info("[BR-INVISO] 玩家 {} 在 {}（{}）{}：槽位 {}，手持槽 {}",
+                player.getGameProfile().getName(), player.level().dimension().location(), source, stage, slots, inv.selected);
+    }
+
+    /** 同一故障类别每台服务器最多每十秒记录一次堆栈。 */
+    public void warn(ServerPlayer player, String stage, Throwable error) {
+        int now = player.getServer().getTickCount();
+        Integer next = nextWarning.get(stage);
+        if (next != null && now - next < 0) return;
+        nextWarning.put(stage, now + 200);
+        BattleRoyaleMod.LOGGER.warn("[BR-INVISO] 玩家 {} 在 {}：{}", player.getGameProfile().getName(),
+                player.level().dimension().location(), stage, error);
     }
 
     /** 是否还压着某人的原背包（诊断 / 测试用）。 */
@@ -216,6 +287,9 @@ public final class InventoryIsolation {
     public void onServerStopping(MinecraftServer server) {
         flush(server);
         saved.clear();
+        pendingSync.clear();
+        restoreRetry.clear();
+        nextWarning.clear();
     }
 
     // ==================================================================
@@ -242,6 +316,10 @@ public final class InventoryIsolation {
                 }
                 UUID id = entry.getUUID("id");
                 SavedInventory snapshot = new SavedInventory();
+                String selectedKey = entry.contains("selected") ? "selected" : "assaultSelected";
+                if (entry.contains(selectedKey)) {
+                    snapshot.selected = Math.max(0, Math.min(8, entry.getInt(selectedKey)));
+                }
                 readSlots(entry.getList("main", CompoundTag.TAG_COMPOUND), snapshot.main);
                 readSlots(entry.getList("armor", CompoundTag.TAG_COMPOUND), snapshot.armor);
                 readSlots(entry.getList("offhand", CompoundTag.TAG_COMPOUND), snapshot.offhand);
@@ -270,6 +348,7 @@ public final class InventoryIsolation {
             for (Map.Entry<UUID, SavedInventory> e : saved.entrySet()) {
                 CompoundTag entry = new CompoundTag();
                 entry.putUUID("id", e.getKey());
+                if (e.getValue().selected != null) entry.putInt("selected", e.getValue().selected);
                 entry.put("main", writeSlots(e.getValue().main));
                 entry.put("armor", writeSlots(e.getValue().armor));
                 entry.put("offhand", writeSlots(e.getValue().offhand));
@@ -294,13 +373,15 @@ public final class InventoryIsolation {
 
     /** 清空玩家当前一切随身物品：主背包、护甲、副手、光标（局内物品按需求直接丢弃）。 */
     private static void wipeCurrent(ServerPlayer player) {
+        clearSlots(player);
+        player.inventoryMenu.broadcastChanges();
+    }
+
+    private static void clearSlots(ServerPlayer player) {
         Inventory inv = player.getInventory();
         inv.clearContent();
-        inv.armor.clear();
-        inv.offhand.clear();
         player.inventoryMenu.setCarried(ItemStack.EMPTY);
         inv.selected = 0;
-        player.inventoryMenu.broadcastChanges();
     }
 
     /** 把快照按原槽位写回玩家背包（列表长度不定时先补齐 EMPTY，防原版按定长下标访问越界）。 */
@@ -317,16 +398,6 @@ public final class InventoryIsolation {
         for (int i = 0; i < source.length; i++) {
             target.set(i, source[i]);
         }
-    }
-
-    private static int countNonEmpty(ItemStack[] stacks) {
-        int n = 0;
-        for (ItemStack stack : stacks) {
-            if (stack != null && !stack.isEmpty()) {
-                n++;
-            }
-        }
-        return n;
     }
 
     // ------------------------------------------------------------------
@@ -389,6 +460,8 @@ public final class InventoryIsolation {
 
     /** 一名玩家的进局前背包快照：三段定长数组，全部是深拷贝。 */
     private static final class SavedInventory {
+        // 老版本的非攻防快照没有记录手持槽。
+        Integer selected;
         final ItemStack[] main = new ItemStack[MAIN_SIZE];
         final ItemStack[] armor = new ItemStack[ARMOR_SIZE];
         final ItemStack[] offhand = new ItemStack[OFFHAND_SIZE];
@@ -405,6 +478,15 @@ public final class InventoryIsolation {
             copyInto(inv.armor, snapshot.armor);
             copyInto(inv.offhand, snapshot.offhand);
             return snapshot;
+        }
+
+        SavedInventory copy() {
+            SavedInventory copy = new SavedInventory();
+            copy.selected = selected;
+            copyInto(List.of(main), copy.main);
+            copyInto(List.of(armor), copy.armor);
+            copyInto(List.of(offhand), copy.offhand);
+            return copy;
         }
 
         private static void fillEmpty(ItemStack[] stacks) {

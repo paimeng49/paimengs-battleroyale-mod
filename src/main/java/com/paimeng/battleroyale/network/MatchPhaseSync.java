@@ -36,14 +36,12 @@ public final class MatchPhaseSync {
         if (server == null || phase == null) {
             return;
         }
-        FriendlyByteBuf buf = null;
-        for (ServerPlayer player : RoomManager.players(server)) {
-            if (!ServerPlayNetworking.canSend(player, CHANNEL_ID)) {
-                continue;
-            }
-            // 同一份字节各玩家独立拷贝：FriendlyByteBuf 是一次性读流。
-            buf = encode(phase);
-            ServerPlayNetworking.send(player, CHANNEL_ID, buf);
+        for (ServerPlayer player : RoomManager.players(server)) sendTo(player, phase);
+    }
+
+    public static void sendTo(ServerPlayer player, GamePhase phase) {
+        if (ServerPlayNetworking.canSend(player, CHANNEL_ID)) {
+            ServerPlayNetworking.send(player, CHANNEL_ID, encode(phase));
         }
     }
 

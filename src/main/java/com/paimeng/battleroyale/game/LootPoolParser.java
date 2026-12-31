@@ -178,14 +178,28 @@ public final class LootPoolParser {
     }
 
     public static List<List<ItemStack>> parseStrict(String text, String tag, String mapId) {
+        return parseBoundGroups(text, tag, mapId, false);
+    }
+
+    /** 攻守固定配装：组内绑定物品一起用，坏组不影响其他组。 */
+    public static List<List<ItemStack>> parseFixedLoadout(String text, String tag, String mapId) {
+        return parseBoundGroups(text, tag, mapId, true);
+    }
+
+    private static List<List<ItemStack>> parseBoundGroups(String text, String tag, String mapId, boolean skipInvalidGroup) {
         String cleaned = cleanConfiguration(text);
         if (cleaned.isEmpty()) return List.of();
         List<List<ItemStack>> groups = new ArrayList<>();
+        groupLoop:
         for (String group : cleaned.split(Pattern.quote(GROUP_SEPARATOR), -1)) {
             List<ItemStack> stacks = new ArrayList<>();
             for (String token : group.split(Pattern.quote(ITEM_SEPARATOR), -1)) {
                 ItemStack stack = parseItem(token, tag, mapId);
-                if (stack == null || stack.isEmpty()) return List.of();
+                if (stack == null || stack.isEmpty()) {
+                    if (!skipInvalidGroup) return List.of();
+                    BattleRoyaleMod.LOGGER.warn("[{}] 地图 {} 跳过无效配装组：{}", tag, mapId, group.trim());
+                    continue groupLoop;
+                }
                 stacks.add(stack);
             }
             groups.add(stacks);

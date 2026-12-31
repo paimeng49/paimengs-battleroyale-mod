@@ -170,8 +170,8 @@ public record MapEditorSyncPayload(GameMap map) {
         buf.writeBoolean(map.defenderRespawn);
         buf.writeBoolean(map.assaultAttackersNpcOnly);
         buf.writeVarInt(map.assaultRespawnDelay);
-        buf.writeUtf(clipForWire(map.assaultAttackerLoadout, GameMap.MAX_ASSAULT_LOADOUT), GameMap.MAX_ASSAULT_LOADOUT);
-        buf.writeUtf(clipForWire(map.assaultDefenderLoadout, GameMap.MAX_ASSAULT_LOADOUT), GameMap.MAX_ASSAULT_LOADOUT);
+        buf.writeUtf(map.assaultAttackerLoadout == null ? "" : map.assaultAttackerLoadout, GameMap.MAX_ASSAULT_LOADOUT);
+        buf.writeUtf(map.assaultDefenderLoadout == null ? "" : map.assaultDefenderLoadout, GameMap.MAX_ASSAULT_LOADOUT);
         writeObjective(buf, map.assaultObjective);
     }
 
@@ -181,8 +181,16 @@ public record MapEditorSyncPayload(GameMap map) {
         map.assaultRespawnDelay = buf.readVarInt();
         map.assaultAttackerLoadout = buf.readUtf(GameMap.MAX_ASSAULT_LOADOUT);
         map.assaultDefenderLoadout = buf.readUtf(GameMap.MAX_ASSAULT_LOADOUT);
+        if (GameMap.isAssaultLoadoutTooLong(map.assaultAttackerLoadout)) throw new AssaultLoadoutTooLong("攻方");
+        if (GameMap.isAssaultLoadoutTooLong(map.assaultDefenderLoadout)) throw new AssaultLoadoutTooLong("守方");
         map.assaultObjective = readObjective(buf);
         map.copyMode(map);
+    }
+
+    static final class AssaultLoadoutTooLong extends IllegalArgumentException {
+        AssaultLoadoutTooLong(String role) {
+            super(role + "配装超过 " + GameMap.MAX_ASSAULT_LOADOUT + " 字节，未保存，请缩短后重试");
+        }
     }
 
     public static void writeObjective(FriendlyByteBuf buf, GameMap.ObjectiveArea area) {

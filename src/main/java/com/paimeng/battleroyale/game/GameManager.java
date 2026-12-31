@@ -325,6 +325,7 @@ public final class GameManager {
         }
         this.phase = to;
         this.phaseTicks = 0;
+        if (from == GamePhase.PREPARING) RoomManager.current().onPreparePhaseEnded(server);
         EventBus.INSTANCE.publish(new GameStateChangedEvent(from, to, totalTicks, server));
         if (to == GamePhase.RUNNING && phase == to) {
             var room = RoomManager.current();

@@ -104,7 +104,7 @@ final class AssaultObjectiveRenderer {
         var d = bounds.getCenter().subtract(p.position());
         double angle = Math.atan2(-d.x,d.z) - Math.toRadians(p.getYRot());
         int index = Math.floorMod((int)Math.round(angle * 4 / Math.PI),8);
-        g.drawCenteredString(c.font, Component.translatable("br.objective.distance",
+        GuiDraw.drawCenteredText(g.pose(), c.font, Component.translatable("br.objective.distance",
                 "↑↗→↘↓↙←↖".substring(index,index+1), Math.round(d.length())), g.guiWidth()/2, 24, color);
     }
 
@@ -114,16 +114,23 @@ final class AssaultObjectiveRenderer {
         double step = meta.step();
         var pose = g.pose();
         pose.pushPose();
-        pose.translate((bounds.getCenter().x-meta.originX())/step,(bounds.getCenter().z-meta.originZ())/step,0);
-        pose.scale((float)(1/zoom),(float)(1/zoom),1);
-        int x = (int)Math.ceil(bounds.getXsize()*zoom/step/2);
-        int z = (int)Math.ceil(bounds.getZsize()*zoom/step/2);
-        g.fill(-x,-z,x,z,color & 0xffffff | 0x44000000);
-        g.renderOutline(-x,-z,2*x,2*z,color);
-        g.fill(-2,-2,3,3,color);
-        g.drawCenteredString(c.font,Component.translatable("br.objective"),0,-12,color);
-        g.flush();
-        pose.popPose();
+        try {
+            pose.translate((bounds.getCenter().x - meta.originX()) / step,
+                    (bounds.getCenter().z - meta.originZ()) / step, 0);
+            pose.scale((float) (1 / zoom), (float) (1 / zoom), 1);
+            int x = (int) Math.ceil(bounds.getXsize() * zoom / step / 2);
+            int z = (int) Math.ceil(bounds.getZsize() * zoom / step / 2);
+            // 与地图其他图层使用相同的直绘路径，不在地图裁剪期间刷出共享 GUI 批次。
+            GuiDraw.fill(pose, -x, -z, x, z, (color & 0xffffff) | 0x44000000);
+            GuiDraw.fill(pose, -x, -z, x, -z + 1, color);
+            GuiDraw.fill(pose, -x, z - 1, x, z, color);
+            GuiDraw.fill(pose, -x, -z, -x + 1, z, color);
+            GuiDraw.fill(pose, x - 1, -z, x, z, color);
+            GuiDraw.fill(pose, -2, -2, 3, 3, color);
+            GuiDraw.drawCenteredText(pose, c.font, Component.translatable("br.objective"), 0, -12, color);
+        } finally {
+            pose.popPose();
+        }
     }
     private AssaultObjectiveRenderer() {}
 }

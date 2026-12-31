@@ -6,6 +6,8 @@ import com.google.common.collect.ImmutableList;
 import com.paimeng.battleroyale.BattleRoyaleMod;
 import com.paimeng.battleroyale.game.FlightManager;
 import com.paimeng.battleroyale.game.GameManager;
+import com.paimeng.battleroyale.game.GameModeManager;
+import com.paimeng.battleroyale.game.InventoryIsolation;
 import com.paimeng.battleroyale.team.MatchTeam;
 import com.paimeng.battleroyale.team.MatchTeamManager;
 import com.paimeng.battleroyale.item.ModItems;
@@ -20,7 +22,6 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerBossEvent;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.BossEvent;
-import net.minecraft.world.level.GameType;
 import net.minecraft.server.level.TicketType;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.resources.ResourceLocation;
@@ -976,10 +977,16 @@ public final class GameWorldManager {
         double x;
         double y;
         double z;
+        // 入场依据是目标房间的正式名单，而非传送前玩家所在的大厅或倒计时状态。
+        var room = RoomManager.at(world.dimension());
+        boolean roomEntry = match && room != null;
+        if (roomEntry && !room.isParticipant(player)) throw new IllegalStateException("玩家不在目标房间参赛名单中");
+        boolean newArrival = roomEntry && player.serverLevel() != world;
+        if (newArrival) GameModeManager.INSTANCE.beforeRoomEntry(player);
         // [BR-INVISO] 开局传送（含 br join 落岛与 PREPARING 统一进场）：
         // 传送前把原背包深拷贝进隔离仓并清空当前背包（管理员 match=false 不隔离）。
         if (match) {
-            com.paimeng.battleroyale.game.InventoryIsolation.INSTANCE.onEnterMatch(player);
+            InventoryIsolation.get(player.getServer()).onEnterMatch(player);
         }
         if (match) {
             BlockPos target = matchLanding(map, world);
@@ -997,20 +1004,19 @@ public final class GameWorldManager {
             z = center.getZ() + 0.5;
         }
         try {
-            player.teleportTo(world, x, y, z, player.getYRot(), player.getXRot());
-        } catch (Exception e) {
+            if (roomEntry) teleportWithArrivalCheck(player, world, x, y, z, player.getYRot(), player.getXRot());
+            else player.teleportTo(world, x, y, z, player.getYRot(), player.getXRot());
+        } catch (RuntimeException e) {
             BattleRoyaleMod.LOGGER.warn("传送到游戏维度失败: {}", e.toString());
             player.displayClientMessage(BrText.of("进入游戏维度失败：" + e.getMessage()), false);
             return;
         }
+        if (player.serverLevel() != world) return;
+        if (roomEntry) GameModeManager.INSTANCE.onRoomArrival(player, room, newArrival);
         // [r-FULLRESET] 开局传送成功落进比赛维度：血量/饥饿/饱和度拉满，
         // 清空上一局残留的药水效果与火（管理员 match=false 进入不重置）。
         if (match) {
             com.paimeng.battleroyale.game.FullStatusReset.apply(player);
-            // [BR-GAMEMODE-BUGFIX] 这里不能再硬编码 setGameMode(SURVIVAL)：
-            // 它会把玩家的原模式（如创造）先覆盖掉，导致随后 GameModeManager
-            // 记录到的是"生存"，出图恢复就成了错误的生存模式。模式收敛统一由
-            // 方法末尾的 GameModeManager.onEnterGameWorld（先记录、再按阶段下发）完成。
         }
         // 把重生点也设进游戏维度（维度已挂载进 worlds，死亡/传送按 key 查得到）：
         // 否则玩家在维度里死亡会被原版丢回主世界重生。
@@ -1020,22 +1026,40 @@ public final class GameWorldManager {
         } catch (Throwable t) {
             BattleRoyaleMod.LOGGER.debug("设置游戏维度重生点失败（不影响进入）: {}", t.toString());
         }
-        // 进入时同步一次物资点（HUD / 全屏地图按维度过滤显示）。
-        LootPointsSync.sendTo(player, map);
-        // 自动预加载：玩家真正落进游戏维度时检查底图，缺失就丢后台生成（绝不占主线程）。
-        ensureBaseImagePreloaded(world, MapManager.INSTANCE.getMap(map.mapId));
+        syncMapDisplay(player, map);
         if (!match) {
             // 管理员进入游戏维度：发放物资点工具和出生岛工具。
             giveAdminTools(player);
         }
-        // [BR-GAMEMODE] 成功落进游戏维度：记录进入前的模式并按当前阶段设置局内模式。
-        com.paimeng.battleroyale.game.GameModeManager.INSTANCE.onEnterGameWorld(player);
+    }
+
+    /** 只在服务端已切到目标世界时容忍换维度监听器的异常；尚未到达则交给原失败路径。 */
+    private static void teleportWithArrivalCheck(ServerPlayer player, ServerLevel target,
+                                                  double x, double y, double z, float yaw, float pitch) {
+        ServerLevel from = player.serverLevel();
+        try {
+            player.teleportTo(target, x, y, z, yaw, pitch);
+        } catch (RuntimeException | LinkageError e) {
+            if (from == target || player.serverLevel() != target) throw e;
+            InventoryIsolation.get(player.getServer()).warn(player, "已到达目标维度，换维度回调异常，继续后处理", e);
+        }
+    }
+
+    /** 同步小地图和全屏地图所需的地图编号、物资点及底图。 */
+    public static void syncMapDisplay(ServerPlayer player, GameMap map) {
+        ServerLevel world = player.serverLevel();
+        if (map == null || !isGameWorld(world.dimension())) return;
+        MatchRoom room = RoomManager.at(world.dimension());
+        if (room != null && !room.mapId.equals(map.mapId)) return;
+        LootPointsSync.sendTo(player, map);
+        // 切片从已保存地图读取；生成时取玩家所在的实际维度，不按当前线程的房间上下文猜测。
+        ensureBaseImagePreloaded(world, MapManager.INSTANCE.getMap(map.mapId));
     }
 
     /**
      * [BR-MAP-FIX2] 地图底图自动预加载：br join / 开局传送 / 管理员进图落到游戏维度时，
      * 若该地图还没有 {@link MapBaseImage}（管理员没敲过 preview），就在后台线程触发一次
-     * {@link MapColorGenerator#generateMapImage(GameMap)}，并全服聊天栏提示。
+     * {@link MapColorGenerator#generateMapImage(GameMap, ServerLevel)}，并全服聊天栏提示。
      *
      * <p>性能保护（多人同时 join 也只跑一个任务）：
      * <ul>
@@ -1054,7 +1078,7 @@ public final class GameWorldManager {
             if (MapColorGenerator.isGenerating(map.mapId)) {
                 return;
             }
-            String error = MapColorGenerator.generateMapImage(map);
+            String error = MapColorGenerator.generateMapImage(map, world);
             if (error == null) {
                 BrText.broadcast(world.getServer(), "正在后台预生成地图底图，请稍候...");
                 BattleRoyaleMod.LOGGER.info("[BR-MAP-FIX2] 地图 {} 没有底图数据，玩家进入游戏维度触发后台自动预生成",
@@ -1253,16 +1277,15 @@ public final class GameWorldManager {
                 try {
                     if (overworld != null) {
                         BlockPos spawn = overworld.getSharedSpawnPos();
-                        passenger.teleportTo(overworld, spawn.getX() + 0.5, spawn.getY(),
+                        teleportWithArrivalCheck(passenger, overworld, spawn.getX() + 0.5, spawn.getY(),
                                 spawn.getZ() + 0.5, passenger.getYRot(), passenger.getXRot());
                         resetSpawnToOverworld(passenger, overworld);
                     }
                     com.paimeng.battleroyale.game.GameModeManager.INSTANCE.onLeaveGameWorld(passenger);
-                    // [BR-INVISO] 滞留乘客兜底回大厅：一并结清背包隔离账。
-                    com.paimeng.battleroyale.game.InventoryIsolation.INSTANCE.onLeaveMatch(passenger);
-                } catch (Throwable t) {
-                    BattleRoyaleMod.LOGGER.warn("[BR-RESET] 玩家 {} 送出游戏维度失败：{}",
-                            passenger.getName().getString(), t.toString());
+                } catch (RuntimeException | LinkageError e) {
+                    InventoryIsolation.get(server).warn(passenger, "清场送出游戏维度失败", e);
+                } finally {
+                    recoverReturnedInventory(passenger);
                 }
             }
             if(!world.players().isEmpty()) throw new IllegalStateException("尚有玩家未离开房间");
@@ -1348,6 +1371,7 @@ public final class GameWorldManager {
     public static String leave(ServerPlayer player) {
         ServerLevel current = (ServerLevel) player.level();
         if (!isGameWorld(current.dimension())) {
+            recoverReturn(player);
             return "当前不在游戏维度里";
         }
         MapEditSession.ReturnPoint point = RETURNS.remove(player.getUUID());
@@ -1360,30 +1384,55 @@ public final class GameWorldManager {
                     target = overworld;
                 }
                 if (target != null) {
-                    player.teleportTo(target, point.x(), point.y(), point.z(), point.yaw(), point.pitch());
+                    teleportWithArrivalCheck(player, target, point.x(), point.y(), point.z(), point.yaw(), point.pitch());
                     resetSpawnToOverworld(player, target);
                     // [BR-GAMEMODE] 离开游戏维度：恢复进入前的游戏模式。
                     com.paimeng.battleroyale.game.GameModeManager.INSTANCE.onLeaveGameWorld(player);
-                    // [BR-INVISO] 离开游戏维度：清局内背包 + 返还原背包（无隔离记录 no-op）。
-                    com.paimeng.battleroyale.game.InventoryIsolation.INSTANCE.onLeaveMatch(player);
                     return null;
                 }
             }
             if (overworld != null) {
                 BlockPos spawn = overworld.getSharedSpawnPos();
-                player.teleportTo(overworld, spawn.getX() + 0.5, spawn.getY(), spawn.getZ() + 0.5,
+                teleportWithArrivalCheck(player, overworld, spawn.getX() + 0.5, spawn.getY(), spawn.getZ() + 0.5,
                         player.getYRot(), player.getXRot());
                 resetSpawnToOverworld(player, overworld);
                 // [BR-GAMEMODE] 回主世界同样恢复原模式（结算/强停后的统一路径）。
                 com.paimeng.battleroyale.game.GameModeManager.INSTANCE.onLeaveGameWorld(player);
-                // [BR-INVISO] 回主世界：清局内背包 + 返还原背包。
-                com.paimeng.battleroyale.game.InventoryIsolation.INSTANCE.onLeaveMatch(player);
                 return null;
             }
             return "主世界不可用，暂时无法离开";
-        } catch (Throwable t) {
-            BattleRoyaleMod.LOGGER.warn("离开游戏维度失败", t);
-            return "离开游戏维度失败：" + t.getMessage();
+        } catch (RuntimeException | LinkageError e) {
+            InventoryIsolation.get(server).warn(player, "离开游戏维度失败", e);
+            if (!isGameWorld(player.level().dimension())) {
+                recoverReturn(player);
+                return null;
+            }
+            return "离开游戏维度失败：" + e.getMessage();
+        } finally {
+            recoverReturnedInventory(player);
+        }
+    }
+
+    /** 已在大厅时补做离局处理，模式操作失败也不影响背包返还。 */
+    public static void recoverReturn(ServerPlayer player) {
+        if (isGameWorld(player.level().dimension())) return;
+        try {
+            GameModeManager.INSTANCE.onLeaveGameWorld(player);
+        } catch (RuntimeException | LinkageError e) {
+            InventoryIsolation.get(player.getServer()).warn(player, "返回后恢复游戏模式失败", e);
+        } finally {
+            recoverReturnedInventory(player);
+        }
+    }
+
+    private static void recoverReturnedInventory(ServerPlayer player) {
+        MinecraftServer server = player.getServer();
+        if (server == null) return;
+        InventoryIsolation isolation = InventoryIsolation.get(server);
+        try {
+            isolation.onLeaveMatch(player);
+        } catch (RuntimeException | LinkageError e) {
+            isolation.warn(player, "离局背包处理失败，交给落地检查", e);
         }
     }
 
@@ -1697,7 +1746,7 @@ public final class GameWorldManager {
                             }
                             for (ServerPlayer passenger : new ArrayList<>(inside)) {
                                 try {
-                                    passenger.teleportTo(overworld, spawn.getX() + 0.5, spawn.getY(),
+                                    teleportWithArrivalCheck(passenger, overworld, spawn.getX() + 0.5, spawn.getY(),
                                             spawn.getZ() + 0.5, passenger.getYRot(), passenger.getXRot());
                                     // 玩家数据随后落盘：Dimension/重生点都记为主世界，
                                     // 下次开服登录不会再报 Unknown respawn dimension。
@@ -1705,11 +1754,10 @@ public final class GameWorldManager {
                                     // [BR-GAMEMODE] 关服兜底：把进维度前的模式写回玩家数据。
                                     com.paimeng.battleroyale.game.GameModeManager.INSTANCE
                                             .onLeaveGameWorld(passenger);
-                                    // [BR-GAMEMODE/BR-INVISO] 关服送出：随后玩家数据落盘前
-                                    // 清局内背包 + 返还原背包，主世界里不会残留局内物品。
-                                    com.paimeng.battleroyale.game.InventoryIsolation.INSTANCE
-                                            .onLeaveMatch(passenger);
-                                } catch (Throwable ignored) {
+                                } catch (RuntimeException | LinkageError e) {
+                                    InventoryIsolation.get(server).warn(passenger, "关服送出游戏维度失败", e);
+                                } finally {
+                                    recoverReturnedInventory(passenger);
                                 }
                             }
                         }
@@ -1743,7 +1791,7 @@ public final class GameWorldManager {
         } finally {
             // [BR-INVISO] 关服收尾（必须在上面撤人返还循环之后）：内存台账最终落盘
             // 并清空——账随存档走，换存档重进时由 load 按各自目录的文件恢复。
-            com.paimeng.battleroyale.game.InventoryIsolation.INSTANCE.onServerStopping(server);
+            if (server != null) InventoryIsolation.get(server).onServerStopping(server);
             // [BR-WORLD-FIX] 全部静态集合彻底清空：任何一条残留都可能把上一个会话的
             // 强引用/路径带进下一个会话（单人档"退出到标题再进"是同一 JVM 换 server 实例，
             // static 是唯一跨会话的东西）。

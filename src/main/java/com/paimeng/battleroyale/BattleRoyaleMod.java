@@ -19,6 +19,7 @@ import com.paimeng.battleroyale.game.ChatRouter;
 import com.paimeng.battleroyale.game.GameManager;
 import com.paimeng.battleroyale.game.GameModeManager;
 import com.paimeng.battleroyale.game.GamePhase;
+import com.paimeng.battleroyale.game.InventoryIsolation;
 import com.paimeng.battleroyale.game.DownedManager;
 import com.paimeng.battleroyale.game.FlightManager;
 import com.paimeng.battleroyale.game.KillFeed;
@@ -169,7 +170,15 @@ public final class BattleRoyaleMod implements ModInitializer {
         // 3) 服务端 tick：驱动状态机的自动切换检测 + 毒圈推进与圈外伤害结算（主线程执行）。
         ServerTickEvents.START_WORLD_TICK.register(RoomManager::beginWorld);
         ServerTickEvents.END_WORLD_TICK.register(RoomManager::endWorld);
-        ServerTickEvents.END_SERVER_TICK.register(RoomManager::tick);
+        ServerTickEvents.END_SERVER_TICK.register(GameModeManager.INSTANCE::tick);
+        ServerTickEvents.END_SERVER_TICK.register(server -> {
+            try {
+                RoomManager.tick(server);
+            } finally {
+                // 房间收尾之后检查，独立于换维度事件与当前房间上下文。
+                InventoryIsolation.get(server).tick(server);
+            }
+        });
         net.fabricmc.fabric.api.entity.event.v1.ServerEntityWorldChangeEvents.AFTER_PLAYER_CHANGE_WORLD.register((player,from,to)->{
             var previousRoom = RoomManager.at(from.dimension());
             if (previousRoom == null && RoomManager.at(to.dimension()) == null) return;
@@ -211,6 +220,7 @@ public final class BattleRoyaleMod implements ModInitializer {
         //    顺带清掉这个玩家的标点冷却记录。
         ServerPlayConnectionEvents.DISCONNECT.register(
                 (handler, server) -> { try (var scope = RoomManager.enter(handler.player)) {
+                    InventoryIsolation.get(server).onDisconnect(handler.player);
                     com.paimeng.battleroyale.game.mode.TeamDeathmatch.resetPlayerStreak(handler.player);
                     AssaultMode.onDeparture(handler.player, true);
                     RoomManager.disconnect(handler.player);
@@ -300,6 +310,7 @@ public final class BattleRoyaleMod implements ModInitializer {
         //    会再按服务器端这份配置校验一次。标点没有文本入参，消息文案由
         //    team.PingService 按 PingType 写死后走 TeamMessageSender 发全队。
         GameModeStore.loadOrCreate();
+        com.paimeng.battleroyale.config.MapSizeConfig.loadOrCreate();
         MapManager.INSTANCE.loadAll();
         net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents.SERVER_STARTING.register(server -> {
             com.paimeng.battleroyale.game.mode.BattleModeRegistry.loadProviders();
@@ -311,6 +322,7 @@ public final class BattleRoyaleMod implements ModInitializer {
         com.paimeng.battleroyale.network.TdmTerminalSync.register();
         com.paimeng.battleroyale.game.mode.TaczTdmAmmoCompat.register();
         MapListSync.registerServer();
+        com.paimeng.battleroyale.network.MatchBeaconSync.registerServer();
         // C2：小地图 Tile 切片的 C2S 接收通道（battleroyale:map_tile_request）。
         MapTileSync.registerServer();
         QuickChatStore.loadOrCreate();
@@ -356,7 +368,7 @@ public final class BattleRoyaleMod implements ModInitializer {
         ServerPlayConnectionEvents.JOIN.register(
                 (handler, sender, server) -> { try (var scope = RoomManager.enter(handler.player)) {
                     try {
-                        GameModeManager.INSTANCE.restoreIfStale(handler.player);
+                        GameModeManager.INSTANCE.onLeaveGameWorld(handler.player);
                     } catch (Throwable t) {
                         LOGGER.warn("玩家重连时恢复游戏模式失败", t);
                     }
@@ -406,13 +418,13 @@ public final class BattleRoyaleMod implements ModInitializer {
         // （落在主世界大厅）时返还原背包；重连直接落回游戏维度（还在局内）的绝不二次发放。
         ServerPlayConnectionEvents.JOIN.register(
                 (handler, sender, server) -> {
-                    try (var scope = RoomManager.enter(handler.player)) { try {
-                        com.paimeng.battleroyale.game.InventoryIsolation.INSTANCE
-                                .onLogin(handler.player, server);
-                    } catch (Throwable t) {
-                        LOGGER.warn("[BR-INVISO] 玩家登录返还原背包失败", t);
+                    InventoryIsolation isolation = InventoryIsolation.get(server);
+                    try {
+                        isolation.onLogin(handler.player);
+                    } catch (RuntimeException | LinkageError e) {
+                        isolation.warn(handler.player, "登录背包恢复失败，交给落地检查", e);
                     }
-                } });
+                });
 
         // 重连补发：等待队列里的玩家重新登录后，把他所在地图的物资点列表再推一次
         // （客户端断线时已清空缓存，HUD 侧只读本地缓存，不会再每帧找服务端要数据）。
@@ -461,7 +473,7 @@ public final class BattleRoyaleMod implements ModInitializer {
             if (!matchActive) {
                 // 大厅里死亡重生的普通玩家：若上一局（本局重置后已解散名单）还有未消费的
                 // 原模式记录，这里当场恢复，防止旁观模式被"焊死"带进大厅。
-                GameModeManager.INSTANCE.restoreIfStale(player);
+                GameModeManager.INSTANCE.onLeaveGameWorld(player);
             }
             return;
         }
@@ -563,9 +575,7 @@ public final class BattleRoyaleMod implements ModInitializer {
                 && !MatchTeamManager.current().wasEliminatedThisMatch(playerId)) {
             restoreRejoinerToMatch(player, server);
             // [BR-GAMEMODE 1.3] 掉线兜底：回场的人按当前阶段重置模式（航线/正式局→生存）。
-            if (!AssaultMode.restoreSpectator(player) && !com.paimeng.battleroyale.game.mode.TeamDeathmatch.restorePendingRespawn(player)) {
-                GameModeManager.INSTANCE.onReconnect(player);
-            }
+            GameModeManager.INSTANCE.onReconnect(player);
             return;
         }
         if (inMatch && GameManager.current().isJoined(name)) {
@@ -714,6 +724,14 @@ public final class BattleRoyaleMod implements ModInitializer {
         // 严格从 FLIGHT 第一 tick 开始扫描并预铺全图物资；玩家上飞机后才允许出现箱子。
         if (event.to() == GamePhase.FLIGHT) {
             com.paimeng.battleroyale.game.LootSpawner.current().start(event.server());
+        }
+        if (AssaultMode.selected() && event.to() == GamePhase.RUNNING) {
+            // 攻防跳过航线，直接开打时也补发当前房间的地图数据；不启动经典模式的毒圈等流程。
+            var room = RoomManager.current();
+            for (var player : RoomManager.players(event.server())) {
+                GameWorldManager.syncMapDisplay(player, room.map);
+                AssaultObjective.send(player);
+            }
         }
         if (AssaultMode.directCombat()) return;
         if (event.to() == GamePhase.RUNNING) {

@@ -190,6 +190,14 @@ public final class MapEditorSync {
                                 map.mapId, player.getName().getString());
                         return;
                     }
+                    if (!detailUpdate && !editingSame) {
+                        SelectionData selection = MapEditSession.selectionOf(player.getUUID());
+                        if (selection.isComplete() && selection.exceedsMapSize()) {
+                            player.displayClientMessage(com.paimeng.battleroyale.util.BrText.of(
+                                    "选区跨度不能超过 " + com.paimeng.battleroyale.config.MapSizeConfig.maxMapSize() + " 格"), false);
+                            return;
+                        }
+                    }
                     if (detailUpdate) {
                         // 详情面板保存：把「显示名称 / 源存档 / 飞机速度 / 队伍上限 / 圈外淘汰秒数 /
                         // 物资池配置（lootPool、airdropLootPool、maxLootBoxes、maxAirdrops、airdropStages）/
@@ -263,8 +271,10 @@ public final class MapEditorSync {
                     }
                     if (editingSame || existing == null) map.copyTeamSpawns(draft);
                     else if (existing != null) map.copyTeamSpawns(existing);
-                    map.copyShopPoints(editingSame || existing == null ? draft : existing);
-                    map.assaultObjective = (editingSame || existing == null ? draft : existing).assaultObjective;
+                    GameMap markerSource = editingSame || existing == null ? draft : existing;
+                    map.copyShopPoints(markerSource);
+                    map.copyAssaultRoutes(existing == null || (editingSame && draft.assaultRoutesEdited) ? draft : existing);
+                    map.assaultObjective = markerSource.assaultObjective;
                     if (map.sourceArchivePath == null || map.sourceArchivePath.isBlank()) {
                         BattleRoyaleMod.LOGGER.warn("保存地图 {} 时 sourceArchivePath 仍为空：游戏维度将无法复制区块。"
                                 + "请先在地图编辑器里进入该地图的源存档再保存。mapId={}", map.mapId, map.mapId);
@@ -276,6 +286,12 @@ public final class MapEditorSync {
                     MapEditSession.DRAFTS.put(player.getUUID(), map.copy());
                     player.displayClientMessage(com.paimeng.battleroyale.util.BrText.of("地图 " + map.mapId + " 已保存"), false);
                     MapListSync.send(player);
+                });
+            } catch (MapEditorSyncPayload.AssaultLoadoutTooLong e) {
+                server.execute(() -> {
+                    if (player.createCommandSourceStack().hasPermission(2)) {
+                        player.displayClientMessage(com.paimeng.battleroyale.util.BrText.of(e.getMessage()), false);
+                    }
                 });
             } catch (RuntimeException e) { BattleRoyaleMod.LOGGER.warn("地图编辑器保存包解析失败: {}", e.toString()); }
         });
@@ -453,6 +469,10 @@ public final class MapEditorSync {
         } else if (real.isFrozenMode() || BattleModeRegistry.CLASSIC.equals(real.effectiveModeId())) {
             real.modeId = incoming.effectiveModeId();
             real.enableFrozenMode = real.isFrozenMode();
+        }
+        GameMap draft = MapEditSession.draftOf(player.getUUID());
+        if (real.mapId.equals(draft.mapId) && draft.assaultRoutesEdited) {
+            real.copyAssaultRoutes(draft);
         }
         if (real.isAssault()) {
             MapManager.INSTANCE.saveMap(real);

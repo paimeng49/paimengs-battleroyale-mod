@@ -5,6 +5,7 @@ import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.brigadier.builder.RequiredArgumentBuilder;
+import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 import com.paimeng.battleroyale.BattleRoyaleMod;
 import com.paimeng.battleroyale.config.GameModeStore;
@@ -15,7 +16,7 @@ import com.paimeng.battleroyale.game.GamePhase;
 import com.paimeng.battleroyale.game.LootSpawner;
 import com.paimeng.battleroyale.game.SettlementNotifier;
 import com.paimeng.battleroyale.game.WarmupManager;
-import com.paimeng.battleroyale.item.SelectionToolItem;
+import com.paimeng.battleroyale.config.MapSizeConfig;
 import com.paimeng.battleroyale.item.ModItems;
 import net.minecraft.world.item.ItemStack;
 import com.paimeng.battleroyale.map.EditWorldManager;
@@ -42,6 +43,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.ClickEvent;
+import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.HoverEvent;
 import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.ChatFormatting;
@@ -113,6 +115,14 @@ public final class BrCommand {
         return player == null ? 0 : inRoom(player, () -> com.paimeng.battleroyale.game.mode.AssaultMode.choose(player, side, ballot));
     }
 
+    private static int voteSkip(CommandContext<CommandSourceStack> ctx, Boolean yes)
+            throws com.mojang.brigadier.exceptions.CommandSyntaxException {
+        var player = asPlayer(ctx.getSource());
+        if (player == null) return FAILURE;
+        return inRoom(player, () -> yes == null ? RoomManager.current().startPrepareVote(player)
+                : RoomManager.current().castPrepareVote(player, StringArgumentType.getString(ctx, "ballot"), yes));
+    }
+
     public static void register(CommandDispatcher<CommandSourceStack> dispatcher) {
         dispatcher.register(Commands.literal(CommandRoots.ROOT)
                 .executes(ctx -> rootHelp(ctx.getSource()))
@@ -120,6 +130,16 @@ public final class BrCommand {
                 .then(Commands.literal(CommandRoots.BR)
                         .executes(ctx -> brHelp(ctx.getSource()))
                         .then(Commands.literal("rooms").executes(ctx -> rooms(ctx.getSource())))
+                        .then(Commands.literal("joinroom")
+                                .then(Commands.argument("roomId", StringArgumentType.word())
+                                        .executes(ctx -> inRoom(ctx.getSource().getPlayer(), () -> joinRoom(ctx.getSource(),
+                                                StringArgumentType.getString(ctx, "roomId"))))))
+                        .then(Commands.literal("voteskip")
+                                .executes(ctx -> voteSkip(ctx, null))
+                                .then(Commands.literal("yes").then(Commands.argument("ballot", StringArgumentType.word())
+                                        .executes(ctx -> voteSkip(ctx, true))))
+                                .then(Commands.literal("no").then(Commands.argument("ballot", StringArgumentType.word())
+                                        .executes(ctx -> voteSkip(ctx, false)))))
                         .then(Commands.literal("assaultside")
                                 .then(Commands.literal("red").then(Commands.argument("ballot", StringArgumentType.word())
                                         .executes(ctx -> assaultSide(ctx, 1))))
@@ -292,6 +312,7 @@ public final class BrCommand {
         source.sendSuccess(() -> BrText.of("【大逃杀 · 玩家指令】"), false);
         source.sendSuccess(() -> BrText.of("  rooms —— 查看各房间编号、阶段、人数及生成进度状态"), false);
         source.sendSuccess(() -> BrText.of("  join —— 查看地图列表并加入等待（有大厅队时只有队长能选图）"), false);
+        source.sendSuccess(() -> Component.translatable("message.battleroyale.voteskip.help"), false);
         source.sendSuccess(() -> BrText.of("  leave —— 退出等待；对局中途退出按阵亡结算"), false);
         source.sendSuccess(() -> BrText.of("  team —— 大厅组队（create / invite / accept / deny / hh / join / approve / reject / kick / transfer / leave / list）"), false);
         return SUCCESS;
@@ -312,7 +333,7 @@ public final class BrCommand {
             return FAILURE;
         }
         if (!GameManager.current().getPhase().allowsRosterChange()) {
-            source.sendFailure(BrText.of("对局已经开始或正在结算，不能加入。"));
+            source.sendFailure(BrText.of(RoomManager.MATCH_CLOSED));
             return FAILURE;
         }
         // [BR-MATCHTEAM 模块一] 大厅自由组队：带着大厅队一起排队完全合法，
@@ -324,7 +345,7 @@ public final class BrCommand {
         }
         source.sendSuccess(() -> BrText.of("[大逃杀] 点击选择地图："), false);
         for (GameMap map : maps) {
-            if (map.mapId == null || !map.mapId.matches("[A-Za-z0-9_-]+")) {
+            if (!RoomManager.publicMap(map)) {
                 continue;
             }
             source.sendSuccess(() -> mapOptionLine(map), false);
@@ -354,8 +375,7 @@ public final class BrCommand {
      * 散人（无大厅队伍）返回 false，行为完全不受影响。
      */
     private static boolean isLobbyMemberWithoutLeaderRight(CommandSourceStack source, ServerPlayer player) {
-        Team team = TeamManager.INSTANCE.teamOf(player.getUUID());
-        if (team != null && !team.isLeader(player.getUUID())) {
+        if (!RoomManager.canSeePublicList(player)) {
             source.sendFailure(BrText.of("只有队长才能选择地图加入，请等待队长选择地图！"));
             return true;
         }
@@ -378,6 +398,22 @@ public final class BrCommand {
         GameMap map=MapManager.INSTANCE.getMap(mapId);
         String error=map==null ? "地图不存在" : RoomManager.join(player,map);
         if(error!=null) { source.sendFailure(BrText.of(error)); return FAILURE; }
+        return SUCCESS;
+    }
+
+    private static int joinRoom(CommandSourceStack source, String id) {
+        ServerPlayer player = asPlayer(source);
+        if (player == null || isLobbyMemberWithoutLeaderRight(source, player)) return FAILURE;
+        var room = RoomManager.find(id);
+        if (room == null || !RoomManager.publicMap(MapManager.INSTANCE.getMap(room.mapId))) {
+            source.sendFailure(Component.translatable("message.battleroyale.match_beacon.room_missing"));
+            return FAILURE;
+        }
+        String error = RoomManager.joinRoom(player, room);
+        if (error != null) {
+            source.sendFailure(BrText.of(error));
+            return FAILURE;
+        }
         return SUCCESS;
     }
 
@@ -727,8 +763,8 @@ public final class BrCommand {
             source.sendFailure(BrText.of("请先用选区工具圈定区域"));
             return FAILURE;
         }
-        if (selection.spanX() > SelectionToolItem.MAX_SPAN || selection.spanZ() > SelectionToolItem.MAX_SPAN) {
-            source.sendFailure(BrText.of("选区跨度不能超过 " + SelectionToolItem.MAX_SPAN + " 格"));
+        if (selection.exceedsMapSize()) {
+            source.sendFailure(BrText.of("选区跨度不能超过 " + MapSizeConfig.maxMapSize() + " 格"));
             return FAILURE;
         }
         // 同 ID 已存在时：在真实内存对象上原地更新选区，绝不新建空壳替换
@@ -763,6 +799,7 @@ public final class BrCommand {
             map.manualLootSpawns = new java.util.ArrayList<>();
         }
         if (existing == null || mapId.equals(draft.mapId)) map.copyShopPoints(draft);
+        if (existing == null || (mapId.equals(draft.mapId) && draft.assaultRoutesEdited)) map.copyAssaultRoutes(draft);
         if (selection.archivePath != null && !selection.archivePath.isBlank()) {
             map.sourceArchivePath = selection.archivePath;
         }
@@ -993,8 +1030,8 @@ public final class BrCommand {
         }
         if (editWorld) {
             if (data.isComplete()) {
-                if (data.spanX() > SelectionToolItem.MAX_SPAN || data.spanZ() > SelectionToolItem.MAX_SPAN) {
-                    source.sendSuccess(() -> BrText.of("选区跨度不能超过 " + SelectionToolItem.MAX_SPAN + " 格，请重新圈选"), false);
+                if (data.exceedsMapSize()) {
+                    source.sendSuccess(() -> BrText.of("选区跨度不能超过 " + MapSizeConfig.maxMapSize() + " 格，请重新圈选"), false);
                 } else {
                     source.sendSuccess(() -> BrText.of("当前选区：X " + data.minX() + "~" + data.maxX()
                             + "，Z " + data.minZ() + "~" + data.maxZ()), false);

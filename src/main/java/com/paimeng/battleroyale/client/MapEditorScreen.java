@@ -263,12 +263,19 @@ public final class MapEditorScreen extends Screen {
         return Mth.clamp(Double.isFinite(n)?n:min,min,max);
     }
     private EditBox field(String key,String title,Object original,int limit) {
+        return field(key,title,original,limit,false);
+    }
+    private EditBox poolField(String key,String title,String original,int limit) {
+        return field(key,title,original,limit,true);
+    }
+    private EditBox field(String key,String title,Object original,int limit,boolean clearable) {
+        int clearWidth=48, reserved=clearable?clearWidth+6:0;
         boolean number=original instanceof Number;
-        int size=number?Math.min(92,Math.max(56,w/4)):w;
+        int size=number?Math.min(92,Math.max(56,w/4)):w-reserved;
         boolean inline=number && font.width(title)+size+10<=w;
         labels.add(new Label(x,y+(inline?5:0),inline?w-size-6:w,WHITE,()->title));
         if(!inline) y+=Math.max(14,font.lineHeight+4);
-        EditBox f=new EditBox(font,x+w-size,y,size,20,Component.literal(title));
+        EditBox f=new EditBox(font,x+w-size-reserved,y,size,20,Component.literal(title));
         f.setMaxLength(limit);
         f.setValue(value(key,original));
         f.moveCursorToEnd(); f.setHighlightPos(f.getValue().length());
@@ -279,7 +286,13 @@ public final class MapEditorScreen extends Screen {
             values().put(key,s);
             if(detail!=null) { if(key.startsWith("zone:")) zoneDirty=true; else dirty=true; }
         });
-        body.add(new Placed(addRenderableWidget(f),y)); y+=29; return f;
+        body.add(new Placed(addRenderableWidget(f),y));
+        if(clearable) {
+            Button clear=Button.builder(Component.literal("清空"),button->f.setValue(""))
+                    .bounds(x+w-clearWidth,y,clearWidth,20).build();
+            body.add(new Placed(addRenderableWidget(clear),y));
+        }
+        y+=29; return f;
     }
     private void num(String key,String title,Number n) { field(key,title,n,n instanceof Double?24:10); }
     private void basic() {
@@ -388,7 +401,7 @@ public final class MapEditorScreen extends Screen {
                 heading("团队竞技参数");
                 num("tdmKills", "目标团队击杀数  1~" + GameMap.MAX_TDM_KILL_TARGET, detail.tdmKillTarget);
                 num("tdmRespawn", "复活延迟秒数  1~" + GameMap.MAX_TDM_RESPAWN_DELAY, detail.tdmRespawnDelay);
-                field("tdmPool", "武器自选终端池 · 可粘贴长文本", detail.tdmTerminalPool, GameMap.MAX_TDM_POOL_LENGTH);
+                poolField("tdmPool", "武器自选终端池 · 可粘贴长文本", detail.tdmTerminalPool, GameMap.MAX_TDM_POOL_LENGTH);
                 line("|| 分组，|and| 绑定；末尾空格加数量");
                 line("支持普通物资池的 NBT 写法；留空使用默认池");
                 heading("红蓝出生点");
@@ -415,8 +428,9 @@ public final class MapEditorScreen extends Screen {
                     init();
                 });
                 num("assaultDelay", "守方复活延迟（秒）", detail.assaultRespawnDelay);
-                field("attackLoadout", "攻方固定配装 · 可粘贴长文本", detail.assaultAttackerLoadout, GameMap.MAX_ASSAULT_LOADOUT);
-                field("defendLoadout", "守方固定配装 · 可粘贴长文本", detail.assaultDefenderLoadout, GameMap.MAX_ASSAULT_LOADOUT);
+                // 不在粘贴时截断；保存时按整段文本的 UTF-8 字节数校验。
+                poolField("attackLoadout", "攻方固定配装 · 可粘贴长文本", detail.assaultAttackerLoadout, Integer.MAX_VALUE);
+                poolField("defendLoadout", "守方固定配装 · 可粘贴长文本", detail.assaultDefenderLoadout, Integer.MAX_VALUE);
                 line("|| 分组，|and| 绑定；所有组都发放，支持数量和 NBT。");
                 line("留空、写法无效或超过背包容量时使用基础装备。");
                 line("已保存出生点：红方 " + detail.syncedRedSpawns + " 个，蓝方 " + detail.syncedBlueSpawns + " 个");
@@ -427,6 +441,8 @@ public final class MapEditorScreen extends Screen {
                     line("据点角 B：" + a.maxX() + ", " + a.maxY() + ", " + a.maxZ());
                 }
                 line("在编辑副本持据点工具右键两个角，潜行右键清除，之后保存地图。");
+                line("进攻路线：在编辑副本拿起绘制工具，右键地面布点，潜行右键分线。");
+                line("对空右键查看，左键撤销最新点，潜行左键清空；修改后请保存地图。");
             }
             default -> modepackParameters(selected);
         }
@@ -463,7 +479,7 @@ public final class MapEditorScreen extends Screen {
     private void pools(boolean drop) {
         String key=drop?"drop":"pool", original=drop?detail.airdropLootPool:detail.lootPool;
         heading(drop?"空投物资池":"普通物资池");
-        EditBox box=field(key,"物品列表 · 可粘贴长文本",original,POOL_LIMIT);
+        EditBox box=poolField(key,"物品列表 · 可粘贴长文本",original,POOL_LIMIT);
         box.setHint(Component.literal("minecraft:apple 2"));
         live(()->box.getValue().getBytes(java.nio.charset.StandardCharsets.UTF_8).length+" / "+POOL_LIMIT+" 字节",MINT);
         line("|| 分组，|and| 绑定同刷"); line("末尾空格加数量，例如："); line("minecraft:apple 2 || minecraft:bread");
@@ -578,9 +594,9 @@ public final class MapEditorScreen extends Screen {
         m.tdmTerminalPool=tdmPool;
         String attack = value("attackLoadout", m.assaultAttackerLoadout).trim();
         String defend = value("defendLoadout", m.assaultDefenderLoadout).trim();
-        if (attack.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > GameMap.MAX_ASSAULT_LOADOUT
-                || defend.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > GameMap.MAX_ASSAULT_LOADOUT) {
-            notice="攻守配装每栏最多 " + GameMap.MAX_ASSAULT_LOADOUT + " 字节";
+        if (GameMap.isAssaultLoadoutTooLong(attack) || GameMap.isAssaultLoadoutTooLong(defend)) {
+            String role = GameMap.isAssaultLoadoutTooLong(attack) ? "攻方" : "守方";
+            notice=role + "配装超过 " + GameMap.MAX_ASSAULT_LOADOUT + " 字节，请缩短后保存";
             return;
         }
         m.assaultAttackerLoadout=attack;

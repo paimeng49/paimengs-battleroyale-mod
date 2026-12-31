@@ -13,7 +13,7 @@ import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.context.UseOnContext;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.network.chat.Component;
-import net.minecraft.network.chat.Component;
+import com.paimeng.battleroyale.config.MapSizeConfig;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.ChatFormatting;
 import net.minecraft.core.BlockPos;
@@ -23,7 +23,6 @@ import java.util.List;
 
 /** 左键记点 1、右键记点 2 的选区工具。 */
 public final class SelectionToolItem extends Item {
-    public static final int MAX_SPAN = 2048;
 
     public SelectionToolItem(Item.Properties settings) {
         super(settings);
@@ -97,11 +96,8 @@ public final class SelectionToolItem extends Item {
     }
 
     private static void warnSpan(ServerPlayer player, SelectionData data) {
-        if (!data.isComplete()) {
-            return;
-        }
-        if (data.spanX() > MAX_SPAN || data.spanZ() > MAX_SPAN) {
-            player.displayClientMessage(BrText.of("选区跨度不能超过 " + MAX_SPAN + " 格，请重新圈选"), false);
+        if (data.exceedsMapSize()) {
+            player.displayClientMessage(BrText.of("选区跨度不能超过 " + MapSizeConfig.maxMapSize() + " 格，请重新圈选"), false);
         }
     }
 }

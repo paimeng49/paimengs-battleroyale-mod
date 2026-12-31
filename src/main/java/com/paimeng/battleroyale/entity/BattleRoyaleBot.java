@@ -104,7 +104,7 @@ public final class BattleRoyaleBot extends PathfinderMob {
         setTarget(player);
         walk(player.getX(),player.getZ(),1.2);
     }
-    private boolean enemy(LivingEntity e) {
+    boolean enemy(LivingEntity e) {
         if (e == this || !e.isAlive() || e.isSpectator() || distanceToSqr(e) > (gun == null ? 400 : gun.range() * gun.range())) return false;
         var id = e.getUUID();
         if (!MatchTeamManager.current().isAssigned(id) || MatchTeamManager.current().wasEliminatedThisMatch(id) || MatchTeamManager.current().isTeammate(getUUID(), id)) return false;
@@ -115,7 +115,8 @@ public final class BattleRoyaleBot extends PathfinderMob {
         return e instanceof BattleRoyaleBot;
     }
 
-    private void strike(LivingEntity target) {
+    boolean readyToStrike() { return botAttackCooldown == 0; }
+    void strike(LivingEntity target) {
         if (botAttackCooldown > 0) return;
         botAttackCooldown = 20;
         swing(net.minecraft.world.InteractionHand.MAIN_HAND);
@@ -190,10 +191,12 @@ public final class BattleRoyaleBot extends PathfinderMob {
     }
 
     private BlockPos assaultHome;
-    private LivingEntity assaultTarget;
-    private final BotNavigation teamNavigation = new BotNavigation(this);
+    final BotNavigation teamNavigation = new BotNavigation(this);
 
-    public void setAssaultHome(BlockPos pos) { assaultHome = pos.immutable(); }
+    public void setAssaultHome(BlockPos pos, GameMap.AssaultRoute route, boolean scatter) {
+        assaultHome = pos.immutable();
+        teamNavigation.assignAssaultRoute(route, scatter);
+    }
 
     // 两种模式共享选敌；只在开火时额外检查弹道，不在每刻重扫周围单位。
     private boolean tickGun(ServerLevel world, int clock, boolean assault, boolean attacker) {
@@ -218,51 +221,7 @@ public final class BattleRoyaleBot extends PathfinderMob {
     }
 
     private void tickAssault(ServerLevel world, int clock) {
-        if (assaultHome == null) return;
-        boolean attacker = AssaultMode.team(this) == AssaultMode.ATTACK;
-        if (gun != null) {
-            boolean engaging = tickGun(world, clock, true, attacker);
-            if (!attacker && engaging) return;
-        } else if (tickAssaultMelee(world, clock, attacker)) return;
-        tickAssaultRoute(world, attacker);
-    }
-
-    private boolean tickAssaultMelee(ServerLevel world, int clock, boolean attacker) {
-        if (assaultTarget != null && (!enemy(assaultTarget) || !AssaultMode.isEnemy(this, assaultTarget))) assaultTarget = null;
-        if (clock % 10 == 0) {
-            double radius = attacker ? 3 : 20;
-            assaultTarget = world.getEntitiesOfClass(LivingEntity.class, getBoundingBox().inflate(radius),
-                            e -> enemy(e) && AssaultMode.isEnemy(this, e) && hasLineOfSight(e)
-                                    && (attacker ? distanceToSqr(e) <= 9 : !teamNavigation.ignores(e.getUUID())
-                                    && assaultHome.distToCenterSqr(e.getX(), e.getY(), e.getZ()) <= 32 * 32))
-                    .stream().min(java.util.Comparator.comparingDouble(this::distanceToSqr)).orElse(null);
-        }
-        setTarget(assaultTarget);
-        if (assaultTarget != null) {
-            getLookControl().setLookAt(assaultTarget, 30, 30);
-            if (distanceToSqr(assaultTarget) <= 9 && hasLineOfSight(assaultTarget)) {
-                if (!attacker && !teamNavigation.isEditing()) teamNavigation.stop();
-                strike(assaultTarget);
-                return !attacker;
-            }
-        }
-        return false;
-    }
-
-    private void tickAssaultRoute(ServerLevel world, boolean attacker) {
-        if (attacker) {
-            var area = map.assaultObjective;
-            if (area == null || area.bounds().contains(position())) return;
-            var nearest = new BlockPos(Mth.clamp(getBlockX(), area.minX(), area.maxX()),
-                    Mth.clamp(getBlockY(), area.minY(), area.maxY()), Mth.clamp(getBlockZ(), area.minZ(), area.maxZ()));
-            teamNavigation.tick(world, nearest, area, 1.18, true, area);
-        } else if (assaultTarget != null && !teamNavigation.ignores(assaultTarget.getUUID())) {
-            teamNavigation.tick(world, assaultTarget.blockPosition(), assaultTarget.getUUID(), 1.15, true, null);
-        } else if (assaultHome.distToCenterSqr(getX(), getY(), getZ()) > 12 * 12 && !teamNavigation.ignores("返回出生点")) {
-            teamNavigation.tick(world, assaultHome, "返回出生点", 1.0, true, null);
-        } else {
-            teamNavigation.patrol(world, assaultHome, 6, true);
-        }
+        if (assaultHome != null) teamNavigation.assaultTick(world, clock, assaultHome, gun, supplies);
     }
 
     @Override public void tick() {

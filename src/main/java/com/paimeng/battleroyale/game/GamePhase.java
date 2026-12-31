@@ -38,11 +38,9 @@ public enum GamePhase {
         return displayName;
     }
 
-    /** 大厅阶段（仅 WAITING）允许玩家进出名单。 */
+    /** 等待和准备倒计时可以加入；正式入场后锁定报名。 */
     public boolean allowsRosterChange() {
-        // [BR-MATCHTEAM] 一旦进入 PREPARING，MatchTeam 已依据当前大厅队伍分配完成，
-        // 名单锁死；此后再 join 会造成"分配后新增玩家无队可归"，故只允许 WAITING 变更。
-        return this == WAITING;
+        return this == WAITING || this == PREPARING;
     }
 
     /** 是否处于地图文件重置阶段，禁止玩家加入对局。 */

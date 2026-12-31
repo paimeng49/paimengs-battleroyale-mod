@@ -48,6 +48,18 @@ public final class StatsManager {
 
     private int initialTotal, eliminated;
 
+    /** 倒计时补入玩家，不清掉此前已记录的退出和淘汰。 */
+    public void addPreparingPlayers(MinecraftServer server, java.util.List<ServerPlayer> players, int previousBotCount) {
+        initialTotal += GameManager.current().pendingBotsToSpawn() - previousBotCount;
+        for (ServerPlayer player : players) {
+            if (alivePlayers.add(player.getUUID())) {
+                kills.put(player.getUUID(), 0);
+                initialTotal++;
+            }
+        }
+        sync(server);
+    }
+
     public void botJoined(UUID id) {
         alivePlayers.add(id); // 名额转为实体，剩余人数不变。
     }

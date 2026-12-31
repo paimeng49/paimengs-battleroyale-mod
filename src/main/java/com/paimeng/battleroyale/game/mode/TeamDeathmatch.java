@@ -25,7 +25,6 @@ import net.minecraft.sounds.SoundSource;
 import net.minecraft.util.Mth;
 import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.LivingEntity;
-import net.minecraft.world.level.GameType;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.phys.AABB;
@@ -419,10 +418,8 @@ public final class TeamDeathmatch implements GameModeHandler {
         }
     }
 
-    public static boolean restorePendingRespawn(ServerPlayer player) {
-        if (!selected() || !state().pending.containsKey(player.getUUID())) return false;
-        GameModeManager.INSTANCE.forceSpectatorAfterRespawn(player);
-        return true;
+    public static boolean isWaitingForRespawn(ServerPlayer player) {
+        return selected() && state().pending.containsKey(player.getUUID());
     }
 
     public static void removePlayer(ServerPlayer player) {
@@ -436,7 +433,7 @@ public final class TeamDeathmatch implements GameModeHandler {
         player.setCamera(player);
         player.teleportTo(player.serverLevel(), landing.getX() + 0.5, landing.getY(), landing.getZ() + 0.5,
                 player.getYRot(), 0);
-        player.setGameMode(GameType.SURVIVAL);
+        GameModeManager.INSTANCE.enterCombat(player);
         FullStatusReset.apply(player);
         player.setHealth(player.getMaxHealth());
         player.setAbsorptionAmount(0);

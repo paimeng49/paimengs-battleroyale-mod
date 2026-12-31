@@ -21,7 +21,6 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.damagesource.DamageSource;
-import net.minecraft.world.level.GameType;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.*;
@@ -259,7 +258,7 @@ public final class AssaultMode implements GameModeHandler {
         player.stopRiding();
         player.setCamera(player);
         player.teleportTo(player.serverLevel(), pos.getX() + 0.5, pos.getY(), pos.getZ() + 0.5, player.getYRot(), 0);
-        player.setGameMode(GameType.SURVIVAL);
+        GameModeManager.INSTANCE.enterCombat(player);
         FullStatusReset.apply(player);
         player.setDeltaMovement(Vec3.ZERO);
         player.fallDistance = 0;
@@ -295,10 +294,14 @@ public final class AssaultMode implements GameModeHandler {
     }
 
     public static void onBotSpawn(BattleRoyaleBot bot, BlockPos pos) {
-        bot.setAssaultHome(pos);
+        var room = RoomManager.current();
         var team = MatchTeamManager.current().teamOf(bot.getUUID());
         var member = team.member(bot.getUUID());
         boolean red = team.getTeamNumber() == ATTACK;
+        var routes = room.map.assaultRoutes;
+        var route = red && !routes.isEmpty()
+                ? routes.get(Math.floorMod(member.squadIndex() - 1, routes.size())) : null;
+        bot.setAssaultHome(pos, route, routes.size() == 1);
         bot.equipGun(red ? state().attackers : state().defenders);
         bot.setCustomName(Component.literal((red ? "[红方 " : "[蓝方 ") + member.squadIndex() + "号] " + member.name())
                 .withStyle(red ? ChatFormatting.RED : ChatFormatting.BLUE));
@@ -358,10 +361,9 @@ public final class AssaultMode implements GameModeHandler {
         if (eliminate(player)) recordElimination(player, null, false);
     }
 
-    public static boolean restoreSpectator(ServerPlayer player) {
-        if (!selected() || RoomManager.current().phase() != GamePhase.RUNNING || !state().eliminated.contains(player.getUUID())) return false;
-        GameModeManager.INSTANCE.forceSpectatorAfterRespawn(player);
-        return true;
+    public static boolean isWaitingAsSpectator(ServerPlayer player) {
+        return selected() && RoomManager.current().phase() == GamePhase.RUNNING
+                && state().eliminated.contains(player.getUUID());
     }
 
     public static boolean blocksDamage(ServerPlayer victim, DamageSource source) {

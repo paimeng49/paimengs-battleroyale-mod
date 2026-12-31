@@ -1,0 +1,5 @@
+{
+  "variants": {
+    "": { "model": "battleroyale:block/match_beacon" }
+  }
+}

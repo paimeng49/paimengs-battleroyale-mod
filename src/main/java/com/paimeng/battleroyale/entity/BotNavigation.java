@@ -17,6 +17,7 @@ import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.ai.navigation.GroundPathNavigation;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.DoorBlock;
@@ -24,6 +25,7 @@ import net.minecraft.world.level.block.FenceGateBlock;
 import net.minecraft.world.level.block.LiquidBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.level.pathfinder.Path;
 
@@ -59,7 +61,169 @@ final class BotNavigation {
     private int logAt, logPosX, logPosY, logPosZ;
     private String logKey = "";
 
+    private AssaultPath paths;
+    private AssaultTactics tactics;
+    private int progressAt, reportAt, pinnedTicks;
+    private Vec3 anchor;
+    private double bestDistance;
+    private BlockPos progressGoal;
+
+    private enum RouteIntent { WAYPOINT }
+    enum RouteStep { FOLLOWING, COMPLETE, ABANDONED }
+    private GameMap.AssaultRoute assaultRoute;
+    private boolean scatterRoute, routeOffsetChecked;
+    private int routeIndex, routeTicks, routeIdleTicks, routeMisses;
+    private BlockPos routeTarget;
+    private double routeBestDistance;
+
     BotNavigation(BattleRoyaleBot bot) { this.bot = bot; }
+
+    void assignAssaultRoute(GameMap.AssaultRoute route, boolean scatter) {
+        assaultRoute = route;
+        scatterRoute = scatter;
+        routeIndex = routeTicks = routeIdleTicks = routeMisses = 0;
+        routeTarget = null;
+        routeOffsetChecked = false;
+    }
+
+    boolean hasAssaultRoute() { return assaultRoute != null; }
+
+    /** 仅在非交战时调用：交战可以替换导航目标，但不会动本路线的点序或超时预算。 */
+    RouteStep followAssaultRoute(ServerLevel level, GameMap.ObjectiveArea objective) {
+        BlockPos point = assaultRoute.points().get(routeIndex).pos();
+        if (!TeamDeathmatch.insideMap(bot.map, point) || level.isOutsideBuildHeight(point)
+                || !level.getWorldBorder().isWithinBounds(point)) return finishRoutePoint(level, false);
+        if (routeTarget == null) {
+            routeTarget = point;
+            routeBestDistance = Double.POSITIVE_INFINITY;
+        }
+        if (scatterRoute && !routeOffsetChecked && level.hasChunkAt(point)) {
+            routeOffsetChecked = true;
+            routeTarget = scatteredPoint(level, point, objective);
+            if (!routeTarget.equals(point)) {
+                routeBestDistance = Double.POSITIVE_INFINITY;
+                stop();
+            }
+        }
+        Vec3 target = Vec3.atBottomCenterOf(routeTarget);
+        double distance = bot.position().distanceTo(target);
+        if (distance <= (routeTarget.equals(point) ? 1.75 : 1.0) && Math.abs(bot.getY() - target.y) <= .85
+                && level.hasChunkAt(routeTarget) && clearRoutePoint(level, bot.position(), target)) {
+            return finishRoutePoint(level, true);
+        }
+        if (!RouteIntent.WAYPOINT.equals(intent) || distance < routeBestDistance - .5) {
+            // 交战后可能从另一侧回来，重新测距离，但不白送额外的尝试时间。
+            if (distance < routeBestDistance - .5) routeIdleTicks = 0;
+            routeBestDistance = distance;
+            pinnedTicks = 0;
+        }
+        routeTicks++;
+        routeIdleTicks++;
+        if (routeIdleTicks >= 110 && !routeTarget.equals(point)) {
+            // 偏移点被堵时先试作者原点，别因为随机偏移误跳过正确的点。
+            routeTarget = point;
+            routeBestDistance = Double.POSITIVE_INFINITY;
+            routeIdleTicks = 0;
+            stop();
+        } else if (routeIdleTicks >= 300 || routeTicks >= 900) {
+            return finishRoutePoint(level, false);
+        }
+        // null 不启用据点入口搜索；挖掘、垫脚仍由原导航的地图权限和据点保护检查拦截。
+        tick(level, routeTarget, RouteIntent.WAYPOINT, 1.16, true, null);
+        return RouteStep.FOLLOWING;
+    }
+
+    private RouteStep finishRoutePoint(ServerLevel level, boolean arrived) {
+        stop();
+        routeTarget = null;
+        routeOffsetChecked = false;
+        routeTicks = routeIdleTicks = 0;
+        if (arrived) routeMisses = 0;
+        else {
+            routeMisses++;
+            paths.avoid(bot.blockPosition());
+            if (bot.tickCount >= reportAt) {
+                reportAt = bot.tickCount + 200;
+                BattleRoyaleMod.LOGGER.info("[BR-BOT-NAV] {} bot={} 路线 #{} 跳过第 {} 点",
+                        level.dimension().location(), bot.getId(), assaultRoute.id(), routeIndex + 1);
+            }
+        }
+        if (++routeIndex == assaultRoute.points().size() || routeMisses >= 2) {
+            assaultRoute = null;
+            return arrived ? RouteStep.COMPLETE : RouteStep.ABANDONED;
+        }
+        return RouteStep.FOLLOWING;
+    }
+
+    private BlockPos scatteredPoint(ServerLevel level, BlockPos point, GameMap.ObjectiveArea objective) {
+        Direction side = Direction.NORTH;
+        for (int i = bot.getRandom().nextInt(4); i > 0; i--) side = side.getClockWise();
+        for (int i = 0; i < 4; i++, side = side.getClockWise()) {
+            BlockPos offset = point.relative(side);
+            if (objective.contains(point) == objective.contains(offset) && paths.stand(level, offset)
+                    && clearRoutePoint(level, Vec3.atBottomCenterOf(point), Vec3.atBottomCenterOf(offset))) return offset;
+        }
+        return point;
+    }
+
+    private boolean clearRoutePoint(ServerLevel level, Vec3 from, Vec3 to) {
+        return level.clip(new ClipContext(from.add(0, .8, 0), to.add(0, .8, 0),
+                ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, bot)).getType() == HitResult.Type.MISS;
+    }
+
+    void assaultTick(ServerLevel level, int clock, BlockPos home, BotGun gun, ItemStack supplies) {
+        if (tactics == null) {
+            paths = new AssaultPath(bot);
+            tactics = new AssaultTactics(bot, this, paths, home);
+            configure(true, false);
+            bot.getNavigation().stop();
+        }
+        var path = bot.getNavigation().getPath();
+        if (path != null && !path.isDone()) {
+            BlockPos next = path.getNextNodePos();
+            if (next.distSqr(bot.blockPosition()) <= 4) {
+                openAt(level, next);
+                if (next.getY() > bot.getY()+.6 && bot.onGround()) bot.getJumpControl().jump();
+            }
+        }
+        if (active && goal != null && !RouteIntent.WAYPOINT.equals(intent) && !arrived(goal)) {
+            // 后撤、探头和追敌会切换 intent，另计实际尝试移动却留在原地的时间。
+            if (anchor == null || bot.position().subtract(anchor).horizontalDistanceSqr() >= 1) {
+                anchor = bot.position();
+                pinnedTicks = 0;
+            }
+            if (!isEditing()) pinnedTicks++;
+            double distance = Math.sqrt(goal.distSqr(bot.blockPosition()));
+            if (progressGoal == null || progressGoal.distSqr(goal)>16 || distance < bestDistance-.75) {
+                progressAt = bot.tickCount;
+                progressGoal = goal;
+                bestDistance = distance;
+            }
+            if (pinnedTicks >= 200 || bot.tickCount-progressAt >= 300) {
+                pinnedTicks = 0;
+                abandon(level);
+            }
+        }
+        tactics.tick(level,clock,gun,supplies);
+    }
+
+    void alert(BlockPos lastSeen) {
+        if (tactics != null) tactics.alert(lastSeen);
+    }
+
+    private void abandon(ServerLevel level) {
+        if (bot.tickCount >= reportAt) {
+            reportAt = bot.tickCount + 200;
+            BattleRoyaleMod.LOGGER.info("[BR-BOT-NAV] {} bot={} 脱困超时，放弃子目标 {}",level.dimension().location(),bot.getId(),goal);
+        }
+        paths.avoid(bot.blockPosition());
+        ignoredIntent = intent;
+        ignoredUntil = bot.tickCount + 120;
+        tactics.reroute();
+        stop();
+        progressGoal = null;
+        recoverAt = checkAt = bot.tickCount + 8;
+    }
 
     boolean ignores(Object purpose) { return purpose.equals(ignoredIntent) && bot.tickCount < ignoredUntil; }
 
@@ -136,6 +300,11 @@ final class BotNavigation {
         if (isEditing() && !purpose.equals(intent)) clearEdit();
         if (isEditing()) return;
         if (!purpose.equals(intent)) {
+            // 交火时后撤窗口可能短于普通寻路间隔，切换目的地时立即规划。
+            if (assault) {
+                checkAt = recoverAt = now;
+                progressGoal = null;
+            }
             bot.getNavigation().stop();
             intent = purpose;
             plannedGoal = jumpFoot = null;
@@ -466,6 +635,7 @@ final class BotNavigation {
     private boolean route(ServerLevel level, double speed, GameMap.ObjectiveArea area) {
         double dx = goal.getX() + .5 - bot.getX(), dz = goal.getZ() + .5 - bot.getZ();
         double distance = Math.hypot(dx, dz);
+        if (assault && follow(paths.plan(level, goal), speed)) return true;
         if (area != null && goal.distToCenterSqr(bot.getX(), bot.getY(), bot.getZ()) <= 18 * 18) {
             var targets = new LinkedHashSet<BlockPos>();
             var center = area.bounds().getCenter();
@@ -518,7 +688,12 @@ final class BotNavigation {
 
     private void openPassage(ServerLevel level, Direction facing) {
         for (BlockPos pos : new BlockPos[]{bot.blockPosition().relative(facing), bot.blockPosition()}) {
-            if (!TeamDeathmatch.insideMap(bot.map, pos) || !level.hasChunkAt(pos) || !level.getWorldBorder().isWithinBounds(pos)) continue;
+            openAt(level, pos);
+        }
+    }
+
+    private void openAt(ServerLevel level, BlockPos pos) {
+            if (!TeamDeathmatch.insideMap(bot.map, pos) || !level.hasChunkAt(pos) || !level.getWorldBorder().isWithinBounds(pos)) return;
             var state = level.getBlockState(pos);
             if (state.is(BlockTags.WOODEN_DOORS) && state.getBlock() instanceof DoorBlock door && !door.isOpen(state)) {
                 door.setOpen(bot, level, state, pos, true);
@@ -526,12 +701,24 @@ final class BotNavigation {
                 // 攻防可走栅栏门，团队竞技仅开木门；两种模式都不跨实体栅栏。
                 level.setBlock(pos, state.setValue(FenceGateBlock.OPEN, true), Block.UPDATE_ALL);
             }
-        }
     }
 
     private void recover(ServerLevel level, double speed, boolean attackingObjective) {
         int now = bot.tickCount;
-        recoverAt = now + 50;
+        if (assault) {
+            if (stage >= 5) { abandon(level); return; }
+            var path = bot.getNavigation().getPath();
+            paths.avoid(path != null && !path.isDone() ? path.getNextNodePos() : bot.blockPosition().relative(forward()));
+            if (stage == 2) {
+                stage++;
+                bot.getNavigation().stop();
+                plannedGoal = goal;
+                recoverAt = now + 32;
+                route(level,speed,editObjective);
+                return;
+            }
+        }
+        recoverAt = now + (assault ? 32 : 50);
         Direction forward = forward(), left = forward.getCounterClockWise();
         BlockPos feet = bot.blockPosition();
         boolean wide = now < wideDetourUntil;

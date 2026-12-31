@@ -171,6 +171,7 @@ public class GameMap {
         copy.copyMode(this);
         copy.copyTeamSpawns(this);
         copy.copyShopPoints(this);
+        copy.copyAssaultRoutes(this);
         copy.copyWeather(this);
         copy.botWaveIntervalSeconds = botWaveIntervalSeconds; // [BR-BOT-WAVE]
         copy.redZoneRadius = redZoneRadius;
@@ -346,6 +347,39 @@ public class GameMap {
     public String assaultEliminationFallbackSound = "minecraft:entity.player.death";
     public int assaultRespawnDelay = DEFAULT_TDM_RESPAWN_DELAY;
     public ObjectiveArea assaultObjective;
+    public static final int MAX_ASSAULT_ROUTES = 16;
+    public static final int MAX_ASSAULT_ROUTE_POINTS = 64;
+    /** 仅攻防比赛读取；路线和点的顺序均保留，不经过客户端编辑包。 */
+    public List<AssaultRoute> assaultRoutes = new ArrayList<>();
+    /** 编辑副本中正在绘制的编号；关闭当前路线或保存地图后重新开始。 */
+    public transient int drawingAssaultRouteId;
+    /** 不用未修改的旧草稿覆盖后来保存的路线。 */
+    public transient boolean assaultRoutesEdited;
+
+    public record RoutePoint(int x, int y, int z) {
+        public net.minecraft.core.BlockPos pos() { return new net.minecraft.core.BlockPos(x, y, z); }
+    }
+
+    public record AssaultRoute(int id, List<RoutePoint> points) {
+        public AssaultRoute {
+            points = points == null ? List.of() : points.stream()
+                    .filter(java.util.Objects::nonNull).limit(MAX_ASSAULT_ROUTE_POINTS).toList();
+        }
+    }
+
+    public void copyAssaultRoutes(GameMap source) {
+        List<AssaultRoute> result = new ArrayList<>();
+        if (source.assaultRoutes != null) {
+            var ids = new java.util.HashSet<Integer>();
+            for (AssaultRoute route : source.assaultRoutes) {
+                if (route != null && route.id() > 0 && !route.points().isEmpty() && ids.add(route.id())) {
+                    result.add(route); // 路线和点都是不可变值，房间只需复制外层列表。
+                    if (result.size() == MAX_ASSAULT_ROUTES) break;
+                }
+            }
+        }
+        assaultRoutes = result;
+    }
     /** 仅用于团队竞技和攻防；由服务端地图 JSON 配置。 */
     public boolean botCanBreakBlocks = false;
     public boolean botCanPlaceBlocks = true;
@@ -417,8 +451,8 @@ public class GameMap {
                 : Math.min(MAX_TDM_RESPAWN_DELAY, source.tdmRespawnDelay);
         String pool = com.paimeng.battleroyale.game.LootPoolParser.cleanConfiguration(source.tdmTerminalPool);
         tdmTerminalPool = pool.length() <= MAX_TDM_POOL_LENGTH ? pool : "";
-        assaultAttackerLoadout = cleanAssaultLoadout(source.assaultAttackerLoadout);
-        assaultDefenderLoadout = cleanAssaultLoadout(source.assaultDefenderLoadout);
+        assaultAttackerLoadout = cleanAssaultLoadout(source.assaultAttackerLoadout, "攻方");
+        assaultDefenderLoadout = cleanAssaultLoadout(source.assaultDefenderLoadout, "守方");
         defenderRespawn = source.defenderRespawn;
         assaultAttackersNpcOnly = source.assaultAttackersNpcOnly;
         assaultPlaySelfDeathSound = source.assaultPlaySelfDeathSound;
@@ -430,10 +464,18 @@ public class GameMap {
         botCanBreakBlocks = source.botCanBreakBlocks;
         botCanPlaceBlocks = source.botCanPlaceBlocks;
     }
-    private static String cleanAssaultLoadout(String text) {
-        if (text == null || text.length() > MAX_ASSAULT_LOADOUT) return "";
-        String cleaned = com.paimeng.battleroyale.game.LootPoolParser.cleanConfiguration(text);
-        return cleaned.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > MAX_ASSAULT_LOADOUT ? "" : cleaned;
+    public static boolean isAssaultLoadoutTooLong(String text) {
+        return text != null && (text.length() > MAX_ASSAULT_LOADOUT
+                || text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > MAX_ASSAULT_LOADOUT);
+    }
+
+    private String cleanAssaultLoadout(String text, String role) {
+        if (isAssaultLoadoutTooLong(text)) {
+            com.paimeng.battleroyale.BattleRoyaleMod.LOGGER.warn(
+                    "[BR-ASSAULT] 地图 {} {}配装超过 {} 字节，已拒绝加载该栏，请缩短原配置", mapId, role, MAX_ASSAULT_LOADOUT);
+            return "";
+        }
+        return com.paimeng.battleroyale.game.LootPoolParser.cleanConfiguration(text);
     }
 
     public int blizzardCount = 2;

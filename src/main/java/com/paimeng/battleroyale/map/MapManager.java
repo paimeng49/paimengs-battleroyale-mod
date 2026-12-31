@@ -83,6 +83,7 @@ public final class MapManager {
                 map.copyMode(map);
                 map.copyTeamSpawns(map);
                 map.copyShopPoints(map);
+                map.copyAssaultRoutes(map);
             }
             if (map != null && map.mapId != null && !map.mapId.isBlank()) {
                 // [BR-FLIGHT-SPEED] 旧地图 JSON 没有 flightSpeed 字段：Gson 保留初始值 4.0；
@@ -116,6 +117,7 @@ public final class MapManager {
             map.normalizeLootConfiguration(); // [BR-LOOT] 物资池 / 空投配置落盘前过闸
             map.copyMode(map);
             map.copyShopPoints(map);
+            map.copyAssaultRoutes(map);
             ensureCover(map);
             Files.writeString(directory().resolve(map.mapId + ".json"), GSON.toJson(map), StandardCharsets.UTF_8);
             maps.put(map.mapId, map);
@@ -595,7 +597,9 @@ public final class MapManager {
         int maxRegionX = Math.floorDiv(maxChunkX, 32);
         int minRegionZ = Math.floorDiv(minChunkZ, 32);
         int maxRegionZ = Math.floorDiv(maxChunkZ, 32);
-        List<int[]> tiles = new ArrayList<>();
+        long tileCount = ((long) maxRegionX - minRegionX + 1) * ((long) maxRegionZ - minRegionZ + 1);
+        if (tileCount > Integer.MAX_VALUE) return CopyOutcome.failFatal("地图覆盖的区域文件数量超过程序可处理范围", 0);
+        List<int[]> tiles = new ArrayList<>((int) tileCount);
         int existingSources = 0;
         for (int rx = minRegionX; rx <= maxRegionX; rx++) {
             for (int rz = minRegionZ; rz <= maxRegionZ; rz++) {
@@ -688,16 +692,23 @@ public final class MapManager {
             return thread;
         });
         try {
-            for (int[] tile : tiles) {
+            // 每个工作线程一次领取一个区域，避免给整张地图排队创建任务。
+            AtomicInteger next = new AtomicInteger();
+            for (int worker = 0; worker < parallelism; worker++) {
                 pool.execute(() -> {
-                    try {
-                        processRegion(st, snapshots, tile[0], tile[1], scan);
-                    } catch (Throwable ex) {
-                        String message = (scan ? "扫描" : "复制") + "区域 r." + tile[0] + "." + tile[1] + " 失败：" + ex;
-                        st.fatal(message);
-                        BattleRoyaleMod.LOGGER.error("[BR-COPY-SAFE] {} 房间 {}", message, st.destinationRegion.getParent());
+                    while (!st.writeAborted.get() && !Thread.currentThread().isInterrupted()) {
+                        int index = next.getAndIncrement();
+                        if (index >= tiles.size()) return;
+                        int[] tile = tiles.get(index);
+                        try {
+                            processRegion(st, snapshots, tile[0], tile[1], scan);
+                            if (progress != null) progress.onRegionFileDone(done.incrementAndGet(), tiles.size());
+                        } catch (Throwable ex) {
+                            String message = (scan ? "扫描" : "复制") + "区域 r." + tile[0] + "." + tile[1] + " 失败：" + ex;
+                            st.fatal(message);
+                            BattleRoyaleMod.LOGGER.error("[BR-COPY-SAFE] {} 房间 {}", message, st.destinationRegion.getParent());
+                        }
                     }
-                    if (progress != null) progress.onRegionFileDone(done.incrementAndGet(), tiles.size());
                 });
             }
         } finally {
@@ -873,8 +884,10 @@ public final class MapManager {
                 }
                 if (scan) {
                     if (nbt == null) {
-                        if (problem == null) st.missing.incrementAndGet();
-                        else st.bad.incrementAndGet();
+                        // 未生成区域可能连续缺失数万区块，只打印样例；扫描结束仍汇总完整数量。
+                        if (problem == null) {
+                            if (st.missing.incrementAndGet() > 16) continue;
+                        } else st.bad.incrementAndGet();
                         BattleRoyaleMod.LOGGER.warn("[BR-COPY-SCAN] 房间 {} {} ChunkPos={}：{}；源 .mcc 存在={}",
                                 st.destinationRegion.getParent(), problem == null ? "源缺失" : "源损坏或不可读", pos,
                                 problem == null ? (input == null ? "无源区域文件" : "原版无有效索引；被原版丢弃的索引见其警告") : problem,
@@ -914,8 +927,7 @@ public final class MapManager {
                     if (!writer.hasChunk(pos) || !writer.doesChunkExist(pos)) {
                         throw new IOException("目标 hasChunk / 区块流结构校验未通过");
                     }
-                    if (placeholder) {
-                        st.placeholders.incrementAndGet();
+                    if (placeholder && (st.placeholders.incrementAndGet() <= 16 || problem != null)) {
                         BattleRoyaleMod.LOGGER.warn("[BR-COPY-SAFE] 房间 {} ChunkPos={} 已写入安全占位区块（{}）",
                                 st.destinationRegion.getParent(), pos, problem == null ? "源缺失" : problem);
                     }

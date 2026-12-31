@@ -37,6 +37,10 @@ public final class SelectionData {
         return Math.max(z1, z2);
     }
 
+    public boolean exceedsMapSize() {
+        return isComplete() && com.paimeng.battleroyale.config.MapSizeConfig.exceedsLimit(x1, x2, z1, z2);
+    }
+
     public int spanX() {
         return maxX() - minX();
     }

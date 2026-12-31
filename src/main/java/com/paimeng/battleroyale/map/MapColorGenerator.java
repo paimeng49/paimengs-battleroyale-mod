@@ -117,9 +117,9 @@ public final class MapColorGenerator {
         return !RUNNING.isEmpty();
     }
 
-    /** 兼容旧调用：默认分批与内存阈值、无 ActionBar 观众。 */
-    public static String generateMapImage(GameMap map) {
-        return generateMapImage(map, null, DEFAULT_BATCH_SIZE, DEFAULT_MEMORY_LIMIT_MB);
+    /** 从已知的游戏维度后台预加载；不需要管理员先进入预览维度。 */
+    static String generateMapImage(GameMap map, ServerLevel world) {
+        return generateMapImage(map, world, null, DEFAULT_BATCH_SIZE, DEFAULT_MEMORY_LIMIT_MB);
     }
 
     /**
@@ -132,6 +132,11 @@ public final class MapColorGenerator {
      * @return {@code null} 表示任务已提交到后台线程；非 null 是失败原因（给指令回话用）。
      */
     public static String generateMapImage(GameMap map, UUID viewerUuid, int batchSize, int memoryLimitMb) {
+        return generateMapImage(map, null, viewerUuid, batchSize, memoryLimitMb);
+    }
+
+    private static String generateMapImage(GameMap map, ServerLevel world, UUID viewerUuid,
+                                           int batchSize, int memoryLimitMb) {
         if (map == null || map.mapId == null) {
             return "地图对象为空";
         }
@@ -145,12 +150,12 @@ public final class MapColorGenerator {
         if (maxX <= minX || maxZ <= minZ) {
             return "地图 " + map.mapId + " 的选区无效（min/max 相同），先用选区工具圈好范围";
         }
-        MinecraftServer server = GameWorldManager.server();
+        MinecraftServer server = world == null ? GameWorldManager.server() : world.getServer();
         if (server == null) {
             return "服务器尚未启动，无法扫描方块";
         }
-        ServerLevel world = server.getLevel(GameWorldManager.worldKey(map.mapId));
-        if (world == null) {
+        ServerLevel source = world == null ? server.getLevel(GameWorldManager.worldKey(map.mapId)) : world;
+        if (source == null) {
             return "地图 " + map.mapId + " 的游戏维度尚未加载，请先 /paimengmods manager game enter " + map.mapId;
         }
         if (!RUNNING.add(map.mapId)) {
@@ -165,8 +170,8 @@ public final class MapColorGenerator {
                         + "区块范围 chunkX {}~{}、chunkZ {}~{}（共 {} 个区块）；"
                         + "batchSize={}，memoryLimit={}MB；内存只查已加载的，未加载的从磁盘回读：{}",
                 map.mapId, minX, maxX, minZ, maxZ, chunkXMin, chunkXMax, chunkZMin, chunkZMax, totalChunks,
-                batchSize, memoryLimitMb, GameWorldManager.regionDir(server, world.dimension()));
-        EXECUTOR.execute(() -> runScan(map, world, viewerUuid, minX, maxX, minZ, maxZ,
+                batchSize, memoryLimitMb, GameWorldManager.regionDir(server, source.dimension()));
+        EXECUTOR.execute(() -> runScan(map, source, viewerUuid, minX, maxX, minZ, maxZ,
                 chunkXMin, chunkXMax, chunkZMin, chunkZMax, batchSize, memoryLimitMb));
         return null;
     }

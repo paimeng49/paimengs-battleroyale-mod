@@ -27,6 +27,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -183,11 +184,46 @@ public final class MatchTeamManager {
         return planTdm(server, map).error();
     }
 
+    private List<MatchTeamAllocator.Premade> tdmGroups = List.of();
+
     public boolean canFitTdmParty(MinecraftServer server, GameMap map, int size) {
         List<Integer> sizes = new ArrayList<>();
-        for (var group : collectPremades(server, map)) sizes.add(group.members().size());
+        var groups = active ? remainingTdmGroups() : collectPremades(server, map);
+        for (var group : groups) sizes.add(group.members().size());
         sizes.add(size);
         return TdmTeamAllocator.fits(sizes, map.getTdmTeamSize());
+    }
+
+    private List<MatchTeamAllocator.Premade> remainingTdmGroups() {
+        var groups = new ArrayList<MatchTeamAllocator.Premade>();
+        for (var group : tdmGroups) {
+            var members = group.members().stream().filter(m -> GameManager.current().isJoined(m.name())).toList();
+            if (!members.isEmpty()) groups.add(new MatchTeamAllocator.Premade(group.lobbyTeamId(),
+                    group.leaderId(), group.lobbyTeamNumber(), group.displayName(), members));
+        }
+        return groups;
+    }
+
+    /** 入场前先算分队；只有整队传送成功后，才替换本房间的预备分队。 */
+    public Runnable planPreparingTdm(MinecraftServer server, GameMap map, List<ServerPlayer> batch, Team party) {
+        var groups = remainingTdmGroups();
+        var members = batch.stream().map(p -> new MatchTeamAllocator.Member(p.getUUID(),
+                p.getGameProfile().getName(), lobbyOrderOf(party, p.getUUID()), isLobbyLeader(p.getUUID()))).toList();
+        var leader = members.get(0);
+        groups.add(new MatchTeamAllocator.Premade(party == null ? null : party.getTeamId(), leader.playerId(),
+                party == null ? 0 : party.getTeamNumber(), leader.name(), members));
+        var plan = TdmTeamAllocator.plan(groups, map.getTdmTeamSize(), map.getTdmBotFill());
+        if (plan.error() != null) return null;
+        return () -> {
+            // 此时人机尚未生成，按现有分队算法重新计算真人加入后的预留空位。
+            teams.clear();
+            playerToTeam.clear();
+            reservedTeams.clear();
+            unfilled.clear();
+            com.paimeng.battleroyale.game.BotManager.current().resetQueue();
+            tdmGroups = List.copyOf(groups);
+            applyTdmPlan(server, map, plan);
+        };
     }
 
     private TdmTeamAllocator.Plan planTdm(MinecraftServer server, GameMap map) {
@@ -195,8 +231,15 @@ public final class MatchTeamManager {
     }
 
     private boolean allocateTdm(MinecraftServer server, GameMap map) {
-        var plan = planTdm(server, map);
+        var groups = collectPremades(server, map);
+        var plan = TdmTeamAllocator.plan(groups, map.getTdmTeamSize(), map.getTdmBotFill());
         if (plan.error() != null) return false;
+        tdmGroups = List.copyOf(groups);
+        applyTdmPlan(server, map, plan);
+        return true;
+    }
+
+    private void applyTdmPlan(MinecraftServer server, GameMap map, TdmTeamAllocator.Plan plan) {
         var names = new HashSet<String>();
         makeTdmTeam(map, TdmTeamAllocator.RED, plan.red(), plan.redBots(), names);
         makeTdmTeam(map, TdmTeamAllocator.BLUE, plan.blue(), plan.blueBots(), names);
@@ -204,7 +247,56 @@ public final class MatchTeamManager {
         startedTeamCount = 2;
         for (MatchTeam team : teams) TeamSync.syncMatchTeam(team, server);
         broadcastRoster(server);
-        return true;
+    }
+
+    /** 经典和极寒优先整组补位；只有剩余座位分散时才拆分新到的队伍。 */
+    public void addPreparingSquad(MinecraftServer server, GameMap map, List<ServerPlayer> batch, Team party) {
+        var changed = new LinkedHashSet<MatchTeam>();
+        var roster = GameManager.current().getRoster();
+        for (var it = teams.listIterator(); it.hasNext();) {
+            var team = it.next();
+            var staying = team.membersSorted().stream().filter(m -> roster.contains(m.name())).toList();
+            if (staying.size() == team.size()) continue;
+            team.memberIds().forEach(playerToTeam::remove);
+            if (staying.isEmpty()) {
+                it.remove();
+                continue;
+            }
+            var updated = new MatchTeam(team.getMatchTeamId(), team.getLobbyTeamId(), map.mapId,
+                    team.getTeamNumber(), staying.get(0).playerId(), team.getCapacity(), team.isSplitFromPremade());
+            for (var m : staying) {
+                updated.addMember(m.playerId(), updated.size() + 1, m.name(), m.splitOrigin());
+                playerToTeam.put(m.playerId(), updated);
+            }
+            it.set(updated);
+            changed.add(updated);
+        }
+        int capacity = effectiveMaxTeamSize(map);
+        MatchTeam target = teams.stream().filter(t -> t.getCapacity() - t.size() >= batch.size()).findFirst().orElse(null);
+        if (target == null && teams.size() < effectiveMaxTeams(map)) {
+            Set<Integer> numbers = new HashSet<>();
+            teams.forEach(t -> numbers.add(t.getTeamNumber()));
+            unfilled.keySet().forEach(t -> numbers.add(t.getTeamNumber()));
+            int number = 1;
+            while (numbers.contains(number)) number++;
+            target = new MatchTeam(UUID.randomUUID(), party == null ? null : party.getTeamId(), map.mapId,
+                    number, batch.get(0).getUUID(), capacity, false);
+            teams.add(target);
+        }
+        boolean split = target == null;
+        for (var player : batch) {
+            if (target == null || target.size() == target.getCapacity()) {
+                target = teams.stream().filter(t -> t.size() < t.getCapacity()).findFirst().orElseThrow();
+            }
+            var id = player.getUUID();
+            target.addMember(id, target.size() + 1, player.getGameProfile().getName(), split);
+            playerToTeam.put(id, target);
+            changed.add(target);
+        }
+        startedTeamCount = Math.max(startedTeamCount, teams.size() + unfilled.size());
+        if (split) for (var player : batch) player.sendSystemMessage(BrText.of("房间剩余座位分散，你的队伍已分配到不同小队。"));
+        for (var team : changed) TeamSync.syncMatchTeam(team, server);
+        broadcastRoster(server);
     }
 
     public String allocateAssault(MinecraftServer server, GameMap map) {
@@ -784,6 +876,7 @@ List<MatchRosterPayload.Entry> entries = new ArrayList<>();
     private void clearInternal() {
         active = false;
         startedTeamCount = 0;
+        tdmGroups = List.of();
         teams.clear();
         reservedTeams.clear();
         unfilled.clear();

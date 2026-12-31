@@ -86,11 +86,17 @@ public final class ModItems {
     public static final Item RED_SPAWN_TOOL = Registry.register(BuiltInRegistries.ITEM, id("red_spawn_tool"), new TeamSpawnToolItem(true));
     public static final Item BLUE_SPAWN_TOOL = Registry.register(BuiltInRegistries.ITEM, id("blue_spawn_tool"), new TeamSpawnToolItem(false));
     public static final ObjectiveToolItem OBJECTIVE_TOOL = Registry.register(BuiltInRegistries.ITEM, id("objective_tool"), new ObjectiveToolItem());
+    public static final AssaultRouteToolItem ASSAULT_ROUTE_TOOL = Registry.register(BuiltInRegistries.ITEM, id("assault_route_tool"), new AssaultRouteToolItem());
     public static final ShopToolItem SHOP_TOOL = Registry.register(BuiltInRegistries.ITEM, id("shop_tool"), new ShopToolItem());
     public static final com.paimeng.battleroyale.game.mode.TdmTerminalBlock TDM_TERMINAL_BLOCK = Registry.register(
             BuiltInRegistries.BLOCK, id("tdm_weapon_terminal"), new com.paimeng.battleroyale.game.mode.TdmTerminalBlock());
     public static final Item TDM_TERMINAL = Registry.register(BuiltInRegistries.ITEM, id("tdm_weapon_terminal"),
             new net.minecraft.world.item.BlockItem(TDM_TERMINAL_BLOCK, new Item.Properties()));
+
+    public static final MatchBeaconBlock MATCH_BEACON_BLOCK = Registry.register(BuiltInRegistries.BLOCK,
+            id("match_beacon"), new MatchBeaconBlock());
+    public static final Item MATCH_BEACON = Registry.register(BuiltInRegistries.ITEM, id("match_beacon"),
+            new net.minecraft.world.item.BlockItem(MATCH_BEACON_BLOCK, new Item.Properties()));
 
     private static ResourceLocation id(String path) { return new ResourceLocation(BattleRoyaleMod.MOD_ID, path); }
 
@@ -105,6 +111,7 @@ public final class ModItems {
                 .displayItems((parameters, output) -> {
                     output.accept(SELECTION_TOOL); output.accept(LOOT_TOOL); output.accept(CHEST_SPAWN_TOOL);
                     output.accept(RED_SPAWN_TOOL); output.accept(BLUE_SPAWN_TOOL); output.accept(SHOP_TOOL); output.accept(OBJECTIVE_TOOL);
+                    output.accept(ASSAULT_ROUTE_TOOL);
                 }).build();
         Registry.register(BuiltInRegistries.CREATIVE_MODE_TAB, id("drawing_tools"), tools);
         var supplies = net.fabricmc.fabric.api.itemgroup.v1.FabricItemGroup.builder()
@@ -115,10 +122,16 @@ public final class ModItems {
                     output.accept(MEDICAL_KIT); output.accept(PAINKILLER); output.accept(SELF_REVIVER);
                     var campfire = BuiltInRegistries.ITEM.get(id("fuel_campfire"));
                     if (campfire != net.minecraft.world.item.Items.AIR) output.accept(campfire);
-                    output.accept(GRILLED_PORKCHOP); output.accept(TDM_TERMINAL);
+                    output.accept(GRILLED_PORKCHOP); output.accept(TDM_TERMINAL); output.accept(MATCH_BEACON);
                 }).build();
         Registry.register(BuiltInRegistries.CREATIVE_MODE_TAB, id("match_supplies"), supplies);
         net.fabricmc.fabric.api.event.player.UseBlockCallback.EVENT.register((player, world, hand, hit) -> {
+            if (!player.isSpectator() && player.getItemInHand(hand).is(ASSAULT_ROUTE_TOOL)) {
+                if (player instanceof net.minecraft.server.level.ServerPlayer serverPlayer) {
+                    ASSAULT_ROUTE_TOOL.rightClick(serverPlayer, hit.getBlockPos());
+                }
+                return net.minecraft.world.InteractionResult.sidedSuccess(world.isClientSide);
+            }
             if (player.isSpectator() || !player.getItemInHand(hand).is(SHOP_TOOL)) {
                 return net.minecraft.world.InteractionResult.PASS;
             }
@@ -128,6 +141,13 @@ public final class ModItems {
             return net.minecraft.world.InteractionResult.sidedSuccess(world.isClientSide);
         });
         net.fabricmc.fabric.api.event.player.AttackBlockCallback.EVENT.register((player, world, hand, pos, side) -> {
+            if (!player.isSpectator() && player.getItemInHand(hand).is(ASSAULT_ROUTE_TOOL)) {
+                if (player instanceof net.minecraft.server.level.ServerPlayer serverPlayer) {
+                    ASSAULT_ROUTE_TOOL.leftClick(serverPlayer);
+                    return net.minecraft.world.InteractionResult.FAIL;
+                }
+                return net.minecraft.world.InteractionResult.SUCCESS;
+            }
             if (!player.isSpectator() && player.getItemInHand(hand).is(SHOP_TOOL)) {
                 if (player instanceof net.minecraft.server.level.ServerPlayer serverPlayer) {
                     SHOP_TOOL.edit(serverPlayer, pos, true);
